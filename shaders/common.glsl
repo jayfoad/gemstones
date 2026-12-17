@@ -18,6 +18,31 @@ const float CAUSTIC_EXTENT = 3.9;      // maps [-3.9, +3.9] on XZ to [0, 1]
 const float CAUSTIC_FP_SCALE = 64.0;   // fixed-point scale of the atomic accumulation buffer
 const float CAUSTIC_GAIN = 2.2;        // artistic boost of caustic irradiance over the physical value
 
+// The beam: a narrow collimated pencil of white light aimed at the centre diamond. It gets its
+// own photons, on top of CAUSTIC_PHOTONS. Keep in sync with Renderer::kBeamPhotons.
+const float BEAM_PHOTONS = 98304.0;
+
+// Haze: a 3D grid over the set that records the light travelling through the air, so that a
+// thin haze can make it visible. Keep in sync with Renderer::kHazeRes*.
+const uvec3 HAZE_RES = uvec3(224u, 112u, 224u);
+const vec3 HAZE_MIN = vec3(-2.8, 0.0, -2.8);
+const vec3 HAZE_MAX = vec3(2.8, 2.8, 2.8);
+const float HAZE_VOXEL = 5.6 / 224.0;  // cubic voxels, 2.5 cm
+const float HAZE_FP_SCALE = 256.0;     // fixed-point scale of the atomic accumulation buffer
+const float HAZE_SCATTER = 0.006;      // radiance scattered towards the eye per unit fluence and length
+
+// The haze has two parts: a thin haze over the middle of the set, and a much denser layer of fog
+// lying on the table, like the smoke from dry ice. How strongly each one shows the two kinds of
+// light is an artistic choice: the beam is shown mostly by the thin haze, and the studio light
+// that the gems redirect mostly by the fog, where it pools around the outer stones.
+const float HAZE_FOG_HEIGHT = 0.30;     // height over which the fog thins out by a factor e
+const float HAZE_BEAM_IN_FOG = 1.0;     // weight of the beam in the fog (1 = as in the thin haze)
+const float HAZE_STUDIO_IN_HAZE = 0.4;  // weight of redirected studio light in the thin haze
+const float HAZE_STUDIO_IN_FOG = 30.0;  // and in the fog
+const float HAZE_BEAM_ENTRY_GAIN = 0.4; // dims the beam on its way in, so it does not drown the fans
+const float HAZE_STUDIO_STRIDE = 8.0;      // one studio photon in this many is recorded in the haze
+const float HAZE_BEAM_ENTRY_STRIDE = 16.0; // likewise for the beam's way in to the first facet
+
 struct Vertex {
     vec4 pos;    // xyz = position, w = u
     vec4 normal; // xyz = normal,   w = v
@@ -55,6 +80,8 @@ struct SceneData {
     vec4 dofParams;   // x = focusDist, y = apertureRadius, z = time, w = frameIndex
     vec4 studioMood;  // x = moodPhase, y = cos(studioAngle), z = sin(studioAngle), w = tableRadius
     uvec4 counts;     // x = numLights, y = numGems, z = width, w = height
+    vec4 beamOriginAndRadius; // xyz = centre of the beam's source disc, w = beam radius
+    vec4 beamDirAndPower;     // xyz = direction of travel, w = irradiance inside the beam
     Light lights[MAX_LIGHTS];
     GemTarget gems[MAX_GEM_TARGETS];
     mat4 prevFromCurr[MAX_INSTANCES]; // per instance: current world position -> previous frame's

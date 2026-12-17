@@ -1,0 +1,66 @@
+#version 460
+
+// Half-resolution ray march through the haze volume: for every other pixel, how much light the
+// haze scatters towards the camera between the lens and the first surface. The temporal pass
+// upsamples the result and adds it to the picture.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "common.glsl"
+
+layout(set = 0, binding = 0) uniform SceneBlock {
+    SceneData scene;
+};
+layout(set = 0, binding = 1, rgba32f) readonly uniform image2D gbufMetaImg;
+layout(set = 0, binding = 2) uniform sampler3D hazeVolume;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D hazeImg;
+
+const int MAX_STEPS = 300;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 hazeDim = imageSize(hazeImg);
+    if (coord.x >= hazeDim.x || coord.y >= hazeDim.y) return;
+
+    // Each haze pixel stands for the top-left pixel of a 2x2 block of the picture
+    ivec2 dim = ivec2(scene.counts.zw);
+    ivec2 pixel = min(coord * 2, dim - ivec2(1));
+    float depth = imageLoad(gbufMetaImg, pixel).z;
+    if (depth <= 0.0) depth = 100.0;
+
+    vec2 ndc = (vec2(pixel) + 0.5) / vec2(dim) * 2.0 - 1.0;
+    vec4 targetView = scene.invProj * vec4(ndc, 1.0, 1.0);
+    vec3 dir = normalize((scene.invView * vec4(normalize(targetView.xyz / targetView.w), 0.0)).xyz);
+    vec3 origin = scene.cameraPosAndFov.xyz;
+
+    // Part of the view ray that lies inside the grid and in front of the surface
+    vec3 safeDir = mix(dir, vec3(1e-6), lessThan(abs(dir), vec3(1e-6)));
+    vec3 tA = (HAZE_MIN - origin) / safeDir;
+    vec3 tB = (HAZE_MAX - origin) / safeDir;
+    vec3 tNear = min(tA, tB);
+    vec3 tFar = max(tA, tB);
+    float t0 = max(max(tNear.x, tNear.y), max(tNear.z, 0.0));
+    float t1 = min(min(tFar.x, tFar.y), min(tFar.z, depth));
+
+    vec3 radiance = vec3(0.0);
+    if (t1 > t0) {
+        // Steps a little longer than a voxel: the photon deposits are blurred over more than
+        // that, so nothing in the volume is stepped over. The start is dithered per pixel and
+        // per frame to hide the remaining banding.
+        int steps = clamp(int(ceil((t1 - t0) / (HAZE_VOXEL * 1.25))), 1, MAX_STEPS);
+        float stepLen = (t1 - t0) / float(steps);
+        float ign = fract(52.9829189 * fract(dot(vec2(coord), vec2(0.06711056, 0.00583715))));
+        float dither = fract(ign + float(uint(scene.dofParams.w) & 1023u) * 0.61803399);
+
+        vec3 invExtent = 1.0 / (HAZE_MAX - HAZE_MIN);
+        vec3 uvw = (origin + dir * (t0 + dither * stepLen) - HAZE_MIN) * invExtent;
+        vec3 uvwStep = dir * stepLen * invExtent;
+        for (int i = 0; i < steps; ++i) {
+            radiance += textureLod(hazeVolume, uvw, 0.0).rgb;
+            uvw += uvwStep;
+        }
+        radiance *= stepLen * HAZE_SCATTER;
+    }
+
+    imageStore(hazeImg, coord, vec4(radiance, depth));
+}

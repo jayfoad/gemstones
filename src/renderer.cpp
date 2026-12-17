@@ -98,6 +98,8 @@ Renderer::~Renderer() {
     };
     destroyPipe(causticTracePipe_, causticTracePL_, causticTraceDSL_);
     destroyPipe(causticResolvePipe_, causticResolvePL_, causticResolveDSL_);
+    destroyPipe(hazeResolvePipe_, hazeResolvePL_, hazeResolveDSL_);
+    destroyPipe(hazeMarchPipe_, hazeMarchPL_, hazeMarchDSL_);
     destroyPipe(rtPipe_, rtPL_, rtDSL_);
     destroyPipe(temporalPipe_, temporalPL_, temporalDSL_);
     destroyPipe(bloomPipe_, bloomPL_, bloomDSL_);
@@ -111,6 +113,8 @@ Renderer::~Renderer() {
     }
     for (auto& img : causticImgs_) ctx_.destroyImage(img);
     ctx_.destroyBuffer(causticAccumBuffer_);
+    ctx_.destroyImage(hazeVolumeImg_);
+    ctx_.destroyBuffer(hazeAccumBuffer_);
 
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         if (tlas_[i].handle != VK_NULL_HANDLE) {
@@ -507,6 +511,18 @@ void Renderer::createPersistentResources() {
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
 
+    // Haze: the same kind of accumulation buffer, one RGB triple per voxel, and the volume
+    // texture it is resolved into. The volume stays in GENERAL layout: it is updated in place
+    // and sampled every frame.
+    hazeAccumBuffer_ = ctx_.createBuffer(
+        static_cast<VkDeviceSize>(kHazeResX) * kHazeResY * kHazeResZ * 3 * sizeof(uint32_t),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+    hazeVolumeImg_ = ctx_.createImage(
+        kHazeResX, kHazeResY, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, kHazeResZ);
+
     // Ping-pong Caustic RGBA16F textures
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         causticImgs_[i] = ctx_.createImage(
@@ -535,6 +551,18 @@ void Renderer::createPersistentResources() {
                              VK_ACCESS_2_SHADER_READ_BIT);
         causticLayouts_[i] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
+    vkCmdFillBuffer(cmd, hazeAccumBuffer_.buffer, 0, VK_WHOLE_SIZE, 0);
+    ctx_.transitionImage(cmd, hazeVolumeImg_.image,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    vkCmdClearColorImage(cmd, hazeVolumeImg_.image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+    ctx_.transitionImage(cmd, hazeVolumeImg_.image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                         VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     ctx_.endOneTimeCommands(cmd);
 }
 
@@ -551,6 +579,13 @@ void Renderer::createRenderTargets() {
     gbufMetaImg_ = ctx_.createImage(
         w, h, VK_FORMAT_R32G32B32A32_SFLOAT,
         VK_IMAGE_USAGE_STORAGE_BIT);
+
+    // Both stay in GENERAL layout: each is written by one compute pass and read by the next
+    hazeImg_ = ctx_.createImage(
+        hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
+    compositeImg_ = ctx_.createImage(
+        w, h, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
 
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         historyImgs_[i] = ctx_.createImage(
@@ -603,11 +638,13 @@ void Renderer::createRenderTargets() {
                          VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                          VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-    ctx_.transitionImage(cmd, gbufMetaImg_.image,
-                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                         VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    for (VkImage image : {gbufMetaImg_.image, hazeImg_.image, compositeImg_.image}) {
+        ctx_.transitionImage(cmd, image,
+                             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                             VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                             VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    }
     ctx_.endOneTimeCommands(cmd);
     hasRenderedFrame_ = false;
 }
@@ -615,6 +652,8 @@ void Renderer::createRenderTargets() {
 void Renderer::destroyRenderTargets() {
     ctx_.destroyImage(rawHdrImg_);
     ctx_.destroyImage(gbufMetaImg_);
+    ctx_.destroyImage(hazeImg_);
+    ctx_.destroyImage(compositeImg_);
     for (auto& h : historyImgs_) ctx_.destroyImage(h);
     ctx_.destroyImage(bloomAImg_);
     ctx_.destroyImage(bloomBImg_);
@@ -680,6 +719,7 @@ void Renderer::createPipelines() {
         makeBinding(4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT),
         makeBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT),
         makeBinding(6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT),
+        makeBinding(7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT),
     });
     makeComputePipe("caustic_trace.comp.spv", causticTraceDSL_, 0, causticTracePL_, causticTracePipe_);
 
@@ -691,6 +731,22 @@ void Renderer::createPipelines() {
         makeBinding(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT),
     });
     makeComputePipe("caustic_resolve.comp.spv", causticResolveDSL_, 0, causticResolvePL_, causticResolvePipe_);
+
+    // 2b. Haze Resolve and Haze March (Compute)
+    hazeResolveDSL_ = makeDSL({
+        makeBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT),
+        makeBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT),
+        makeBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT),
+    });
+    makeComputePipe("haze_resolve.comp.spv", hazeResolveDSL_, 0, hazeResolvePL_, hazeResolvePipe_);
+
+    hazeMarchDSL_ = makeDSL({
+        makeBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT),
+        makeBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT),
+        makeBinding(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_COMPUTE_BIT),
+        makeBinding(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT),
+    });
+    makeComputePipe("haze_march.comp.spv", hazeMarchDSL_, 0, hazeMarchPL_, hazeMarchPipe_);
 
     // 3. Main Hardware Ray Tracing Pipeline (raygen + miss + closesthit)
     const VkShaderStageFlags rtAll =
@@ -800,6 +856,8 @@ void Renderer::createPipelines() {
         makeBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT),
         makeBinding(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_COMPUTE_BIT),
         makeBinding(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT),
+        makeBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT),
+        makeBinding(6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT),
     });
     makeComputePipe("temporal.comp.spv", temporalDSL_, 0, temporalPL_, temporalPipe_);
 
@@ -823,14 +881,14 @@ void Renderer::createPipelines() {
 void Renderer::createDescriptorPoolAndSets() {
     std::array<VkDescriptorPoolSize, 5> poolSizes{{
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 8},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 24},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 48},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 48},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 48},
     }};
 
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets = 32;
+    poolInfo.maxSets = 48;
     poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
     poolInfo.pPoolSizes = poolSizes.data();
     VK_CHECK(vkCreateDescriptorPool(ctx_.device, &poolInfo, nullptr, &descPool_));
@@ -848,6 +906,8 @@ void Renderer::createDescriptorPoolAndSets() {
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         causticTraceDS_[i] = allocSet(causticTraceDSL_);
         causticResolveDS_[i] = allocSet(causticResolveDSL_);
+        hazeResolveDS_[i] = allocSet(hazeResolveDSL_);
+        hazeMarchDS_[i] = allocSet(hazeMarchDSL_);
         rtDS_[i] = allocSet(rtDSL_);
         temporalDS_[i] = allocSet(temporalDSL_);
         bloomExtractDS_[i] = allocSet(bloomDSL_);
@@ -872,8 +932,9 @@ void Renderer::createDescriptorPoolAndSets() {
         VkDescriptorBufferInfo mInfoBuf{meshInfoBuffer_.buffer, 0, VK_WHOLE_SIZE};
         VkDescriptorBufferInfo matBuf{materialBuffer_.buffer, 0, VK_WHOLE_SIZE};
         VkDescriptorBufferInfo cAccumInfo{causticAccumBuffer_.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo hAccumInfo{hazeAccumBuffer_.buffer, 0, VK_WHOLE_SIZE};
 
-        std::array<VkWriteDescriptorSet, 7> ctWrites{};
+        std::array<VkWriteDescriptorSet, 8> ctWrites{};
         ctWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asWrite, causticTraceDS_[curr], 0, 0, 1,
                        VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nullptr, nullptr, nullptr};
         ctWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, causticTraceDS_[curr], 1, 0, 1,
@@ -888,7 +949,19 @@ void Renderer::createDescriptorPoolAndSets() {
                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &matBuf, nullptr};
         ctWrites[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, causticTraceDS_[curr], 6, 0, 1,
                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cAccumInfo, nullptr};
+        ctWrites[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, causticTraceDS_[curr], 7, 0, 1,
+                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &hAccumInfo, nullptr};
         vkUpdateDescriptorSets(ctx_.device, static_cast<uint32_t>(ctWrites.size()), ctWrites.data(), 0, nullptr);
+
+        VkDescriptorImageInfo hazeVolStor{VK_NULL_HANDLE, hazeVolumeImg_.view, VK_IMAGE_LAYOUT_GENERAL};
+        std::array<VkWriteDescriptorSet, 3> hrWrites{};
+        hrWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, hazeResolveDS_[curr], 0, 0, 1,
+                       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
+        hrWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, hazeResolveDS_[curr], 1, 0, 1,
+                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &hAccumInfo, nullptr};
+        hrWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, hazeResolveDS_[curr], 2, 0, 1,
+                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hazeVolStor, nullptr, nullptr};
+        vkUpdateDescriptorSets(ctx_.device, static_cast<uint32_t>(hrWrites.size()), hrWrites.data(), 0, nullptr);
 
         VkDescriptorImageInfo prevCImg{VK_NULL_HANDLE, causticImgs_[prev].view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo currCImg{VK_NULL_HANDLE, causticImgs_[curr].view, VK_IMAGE_LAYOUT_GENERAL};
@@ -920,6 +993,10 @@ void Renderer::updateRenderTargetDescriptors() {
     VkDescriptorImageInfo glareStor{VK_NULL_HANDLE, glareImg_.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo glareSamp{linearSampler_, glareImg_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo finalStor{VK_NULL_HANDLE, finalImg_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo hazeStor{VK_NULL_HANDLE, hazeImg_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo hazeVolSamp{linearSampler_, hazeVolumeImg_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo compositeStor{VK_NULL_HANDLE, compositeImg_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo compositeSamp{linearSampler_, compositeImg_.view, VK_IMAGE_LAYOUT_GENERAL};
 
     for (uint32_t curr = 0; curr < kFramesInFlight; ++curr) {
         uint32_t prev = 1u - curr;
@@ -936,8 +1013,6 @@ void Renderer::updateRenderTargetDescriptors() {
                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo currHistStor{VK_NULL_HANDLE, historyImgs_[curr].view,
                                            VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo currHistSamp{linearSampler_, historyImgs_[curr].view,
-                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
         // Main RT DS
         std::array<VkWriteDescriptorSet, 9> rtWrites{};
@@ -961,8 +1036,20 @@ void Renderer::updateRenderTargetDescriptors() {
                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &gbufInfo, nullptr, nullptr};
         vkUpdateDescriptorSets(ctx_.device, static_cast<uint32_t>(rtWrites.size()), rtWrites.data(), 0, nullptr);
 
+        // Haze March DS
+        std::array<VkWriteDescriptorSet, 4> hmWrites{};
+        hmWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, hazeMarchDS_[curr], 0, 0, 1,
+                       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
+        hmWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, hazeMarchDS_[curr], 1, 0, 1,
+                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &gbufInfo, nullptr, nullptr};
+        hmWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, hazeMarchDS_[curr], 2, 0, 1,
+                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hazeVolSamp, nullptr, nullptr};
+        hmWrites[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, hazeMarchDS_[curr], 3, 0, 1,
+                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hazeStor, nullptr, nullptr};
+        vkUpdateDescriptorSets(ctx_.device, static_cast<uint32_t>(hmWrites.size()), hmWrites.data(), 0, nullptr);
+
         // Temporal DS
-        std::array<VkWriteDescriptorSet, 5> tWrites{};
+        std::array<VkWriteDescriptorSet, 7> tWrites{};
         tWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, temporalDS_[curr], 0, 0, 1,
                       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
         tWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, temporalDS_[curr], 1, 0, 1,
@@ -973,20 +1060,24 @@ void Renderer::updateRenderTargetDescriptors() {
                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &prevHistSamp, nullptr, nullptr};
         tWrites[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, temporalDS_[curr], 4, 0, 1,
                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &currHistStor, nullptr, nullptr};
+        tWrites[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, temporalDS_[curr], 5, 0, 1,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hazeStor, nullptr, nullptr};
+        tWrites[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, temporalDS_[curr], 6, 0, 1,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &compositeStor, nullptr, nullptr};
         vkUpdateDescriptorSets(ctx_.device, static_cast<uint32_t>(tWrites.size()), tWrites.data(), 0, nullptr);
 
-        // Bloom Extract DS (currHist -> bloomA)
+        // Bloom Extract DS (composite -> bloomA)
         std::array<VkWriteDescriptorSet, 2> beWrites{};
         beWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, bloomExtractDS_[curr], 0, 0, 1,
-                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &currHistSamp, nullptr, nullptr};
+                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &compositeSamp, nullptr, nullptr};
         beWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, bloomExtractDS_[curr], 1, 0, 1,
                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &bloomAStor, nullptr, nullptr};
         vkUpdateDescriptorSets(ctx_.device, static_cast<uint32_t>(beWrites.size()), beWrites.data(), 0, nullptr);
 
-        // Glare DS (currHist -> glareImg)
+        // Glare DS (composite -> glareImg)
         std::array<VkWriteDescriptorSet, 2> glWrites{};
         glWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, bloomGlareDS_[curr], 0, 0, 1,
-                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &currHistSamp, nullptr, nullptr};
+                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &compositeSamp, nullptr, nullptr};
         glWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, bloomGlareDS_[curr], 1, 0, 1,
                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &glareStor, nullptr, nullptr};
         vkUpdateDescriptorSets(ctx_.device, static_cast<uint32_t>(glWrites.size()), glWrites.data(), 0, nullptr);
@@ -994,7 +1085,7 @@ void Renderer::updateRenderTargetDescriptors() {
         // Tonemap DS
         std::array<VkWriteDescriptorSet, 4> tmWrites{};
         tmWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, tonemapDS_[curr], 0, 0, 1,
-                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &currHistSamp, nullptr, nullptr};
+                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &compositeSamp, nullptr, nullptr};
         tmWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, tonemapDS_[curr], 1, 0, 1,
                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &bloomASamp, nullptr, nullptr};
         tmWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, tonemapDS_[curr], 2, 0, 1,
@@ -1115,6 +1206,7 @@ bool Renderer::renderFrame(const Scene& scene, uint32_t frameIndex) {
     // --- 0. Rebuild TLAS + Clear Caustic Accumulation Buffer ---
     recordTLASBuild(cmd, curr, scene);
     vkCmdFillBuffer(cmd, causticAccumBuffer_.buffer, 0, VK_WHOLE_SIZE, 0);
+    // (the haze accumulation buffer is cleared by the haze resolve pass as it reads it)
 
     cmdMemoryBarrier(
         cmd,
@@ -1130,7 +1222,7 @@ bool Renderer::renderFrame(const Scene& scene, uint32_t frameIndex) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, causticTracePipe_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, causticTracePL_,
                             0, 1, &causticTraceDS_[curr], 0, nullptr);
-    vkCmdDispatch(cmd, kCausticPhotons / 256u, 1, 1);
+    vkCmdDispatch(cmd, (kBeamPhotons + kCausticPhotons) / 256u, 1, 1);
 
     stamp(); // 2: photon tracing done
 
@@ -1166,7 +1258,13 @@ bool Renderer::renderFrame(const Scene& scene, uint32_t frameIndex) {
                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     causticLayouts_[curr] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    stamp(); // 3: caustic resolve done
+    // --- 2b. Haze Resolve: photon deposits -> fluence volume, blended in place ---
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hazeResolvePipe_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hazeResolvePL_,
+                            0, 1, &hazeResolveDS_[curr], 0, nullptr);
+    vkCmdDispatch(cmd, divUp(kHazeResX, 4u), divUp(kHazeResY, 4u), divUp(kHazeResZ, 4u));
+
+    stamp(); // 3: caustic + haze resolve done
 
     // --- 3. Main Hardware Ray Tracing Pass (VK_KHR_ray_tracing_pipeline) ---
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtPipe_);
@@ -1176,10 +1274,26 @@ bool Renderer::renderFrame(const Scene& scene, uint32_t frameIndex) {
 
     stamp(); // 4: path tracing done
 
+    // --- 3b. Haze March (half-res): light scattered towards the camera in front of each pixel ---
+    // Makes the path tracer's outputs and the haze volume visible to the compute passes below
+    cmdMemoryBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hazeMarchPipe_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hazeMarchPL_,
+                            0, 1, &hazeMarchDS_[curr], 0, nullptr);
+    vkCmdDispatch(cmd, divUp(hw, 8u), divUp(hh, 8u), 1);
+
+    stamp(); // 5: haze march done
+
     // --- 4. Motion-Reprojected Temporal Stabilization ---
     cmdMemoryBarrier(
         cmd,
-        VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 
     if (historyLayouts_[prev] != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -1209,12 +1323,18 @@ bool Renderer::renderFrame(const Scene& scene, uint32_t frameIndex) {
                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     historyLayouts_[curr] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    stamp(); // 5: temporal done
+    // The composite image the temporal pass wrote is sampled by bloom and tone mapping
+    cmdMemoryBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    stamp(); // 6: temporal done
 
     // --- 5. Half-Res HDR Bloom & 6-Point Optical Diamond Star Glare ---
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bloomPipe_);
 
-    // 5a. Bright-pass extract (currHist -> bloomA)
+    // 5a. Bright-pass extract (composite -> bloomA)
     ctx_.transitionImage(cmd, bloomAImg_.image,
                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
@@ -1260,7 +1380,7 @@ bool Renderer::renderFrame(const Scene& scene, uint32_t frameIndex) {
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
-    // 5d. 6-point optical diffraction star-glare (currHist -> glareImg)
+    // 5d. 6-point optical diffraction star-glare (composite -> glareImg)
     ctx_.transitionImage(cmd, glareImg_.image,
                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
@@ -1276,7 +1396,7 @@ bool Renderer::renderFrame(const Scene& scene, uint32_t frameIndex) {
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
-    stamp(); // 6: bloom + glare done
+    stamp(); // 7: bloom + glare done
 
     // --- 6. ACES Filmic Tone Mapping + Dithering ---
     ctx_.transitionImage(cmd, finalImg_.image,
@@ -1316,7 +1436,7 @@ bool Renderer::renderFrame(const Scene& scene, uint32_t frameIndex) {
                    finalImg_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    scImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    1, &blit, VK_FILTER_NEAREST);
-    stamp(); // 7: tonemap + blit done
+    stamp(); // 8: tonemap + blit done
 
     ctx_.transitionImage(cmd, scImg,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -1377,8 +1497,8 @@ void Renderer::collectTimestamps(uint32_t slot) {
 void Renderer::printProfile() const {
     if (profiledFrames_ == 0) return;
     static const char* kNames[kNumTimestamps - 1] = {
-        "TLAS build + clear", "Caustic photon trace", "Caustic resolve", "Path tracing",
-        "Temporal", "Bloom + glare", "Tonemap + blit",
+        "TLAS build + clear", "Photon trace", "Caustic + haze resolve", "Path tracing",
+        "Haze march", "Temporal", "Bloom + glare", "Tonemap + blit",
     };
     const double inv = 1.0 / static_cast<double>(profiledFrames_);
     double total = 0.0;

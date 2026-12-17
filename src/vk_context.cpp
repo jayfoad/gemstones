@@ -378,7 +378,8 @@ Buffer VkContext::createDeviceBufferWithData(const void* data, VkDeviceSize size
 }
 
 Image VkContext::createImage(uint32_t width, uint32_t height, VkFormat format,
-                             VkImageUsageFlags usage, VkImageAspectFlags aspect) const {
+                             VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                             uint32_t depth) const {
     Image img{};
     img.format = format;
     img.width = width;
@@ -386,9 +387,9 @@ Image VkContext::createImage(uint32_t width, uint32_t height, VkFormat format,
 
     VkImageCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    info.imageType = VK_IMAGE_TYPE_2D;
+    info.imageType = (depth > 1) ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     info.format = format;
-    info.extent = {width, height, 1};
+    info.extent = {width, height, depth};
     info.mipLevels = 1;
     info.arrayLayers = 1;
     info.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -412,7 +413,7 @@ Image VkContext::createImage(uint32_t width, uint32_t height, VkFormat format,
     VkImageViewCreateInfo viewInfo{};
     viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     viewInfo.image = img.image;
-    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.viewType = (depth > 1) ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
     viewInfo.format = format;
     viewInfo.subresourceRange.aspectMask = aspect;
     viewInfo.subresourceRange.baseMipLevel = 0;

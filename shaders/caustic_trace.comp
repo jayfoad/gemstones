@@ -25,6 +25,9 @@ layout(set = 0, binding = 5, std430) readonly buffer MaterialBuffer {
 layout(set = 0, binding = 6, std430) buffer CausticAccumBuffer {
     uint causticAccum[]; // 3 * CAUSTIC_RES * CAUSTIC_RES (R, G, B fixed-point)
 };
+layout(set = 0, binding = 7, std430) buffer HazeAccumBuffer {
+    uint hazeAccum[]; // 3 * HAZE_RES.x * HAZE_RES.y * HAZE_RES.z (R, G, B fixed-point)
+};
 
 // Compute flat outward world normal + local ray dir for a committed rayQuery hit
 void getHitGeometry(rayQueryEXT rq, vec3 rayDir,
@@ -86,6 +89,61 @@ void splatCaustic(vec2 worldXZ, vec3 rgb) {
     }
 }
 
+// Record a photon's flight through the air in the haze grid. The segment is sampled at jittered
+// three-voxel intervals; each sample adds (photon weight * interval) to a voxel, so a voxel's
+// total divided by its volume is the fluence there.
+void depositHaze(vec3 origin, vec3 dir, float tMax, vec3 rgb, bool isBeam, inout uint seed) {
+    vec3 safeDir = mix(dir, vec3(1e-6), lessThan(abs(dir), vec3(1e-6)));
+    vec3 tA = (HAZE_MIN - origin) / safeDir;
+    vec3 tB = (HAZE_MAX - origin) / safeDir;
+    vec3 tNear = min(tA, tB);
+    vec3 tFar = max(tA, tB);
+    float t0 = max(max(tNear.x, tNear.y), max(tNear.z, 0.0));
+    float t1 = min(min(tFar.x, tFar.y), min(tFar.z, tMax));
+    if (t1 <= t0) return;
+
+    const float stride = HAZE_VOXEL * 3.0;
+    vec3 value = min(max(rgb, vec3(0.0)), vec3(4000.0)) * (stride * HAZE_FP_SCALE);
+
+    for (float t = t0 + stride * rand01(seed); t < t1; t += stride) {
+        // Each sample is moved at random before it is assigned to a voxel, by the sum of three
+        // uniform offsets: a near-Gaussian spread of about 0.9 voxels. On average that blurs
+        // the deposits just enough that the brightness of a beam thinner than a voxel does
+        // not pulse as the beam passes between voxel centres.
+        uint h1 = pcgHash(seed);
+        uint h2 = pcgHash(h1 ^ 0x9E3779B9u);
+        uint h3 = pcgHash(h2 ^ 0x85EBCA6Bu);
+        seed = h3;
+        vec3 jitter = (vec3(h1 & 1023u, (h1 >> 10) & 1023u, (h1 >> 20) & 1023u) +
+                       vec3(h2 & 1023u, (h2 >> 10) & 1023u, (h2 >> 20) & 1023u) +
+                       vec3(h3 & 1023u, (h3 >> 10) & 1023u, (h3 >> 20) & 1023u)) * (1.8 / 1024.0) - 2.7;
+        // Studio light is spread wider still. It is there as a soft glow in the fog, and fewer
+        // photons carry it, so it needs the extra smoothing to stay free of coloured speckle.
+        if (!isBeam) jitter *= 2.2;
+        vec3 pos = origin + dir * t;
+        ivec3 c = ivec3(floor((pos - HAZE_MIN) * (1.0 / HAZE_VOXEL) + jitter));
+        if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(HAZE_RES)))) continue;
+
+        // How much haze there is here for this kind of light to show up in (see common.glsl).
+        // The thin haze fades out with distance from the middle and with height, so that beams
+        // fade away instead of ending; the fog favours the outer ring of stones.
+        float dist = length(pos.xz);
+        float thin = smoothstep(0.85 * HAZE_MAX.x, 0.45 * HAZE_MAX.x, dist) *
+                     smoothstep(HAZE_MAX.y, 0.5 * HAZE_MAX.y, pos.y);
+        float fog = exp(-max(pos.y, 0.0) / HAZE_FOG_HEIGHT);
+        float density = isBeam
+            ? thin + HAZE_BEAM_IN_FOG * fog
+            : HAZE_STUDIO_IN_HAZE * thin + HAZE_STUDIO_IN_FOG * fog * mix(0.35, 1.0, smoothstep(0.6, 1.5, dist));
+
+        // Stochastic rounding keeps faint photons unbiased
+        uvec3 val = uvec3(value * density + float(h2 >> 8) * (1.0 / 16777216.0));
+        uint base = ((uint(c.z) * HAZE_RES.y + uint(c.y)) * HAZE_RES.x + uint(c.x)) * 3u;
+        if (val.r > 0u) atomicAdd(hazeAccum[base + 0u], val.r);
+        if (val.g > 0u) atomicAdd(hazeAccum[base + 1u], val.g);
+        if (val.b > 0u) atomicAdd(hazeAccum[base + 2u], val.b);
+    }
+}
+
 // Cone from a light that encloses a gem's bounding sphere
 void gemCone(vec3 lightPos, uint g, out vec3 axis, out float cosMax, out float dist) {
     vec3 toGem = scene.gems[g].centerAndRadius.xyz - lightPos;
@@ -101,96 +159,144 @@ void main() {
     uint frame = uint(scene.dofParams.w);
     uint seed = pcgHash(tid ^ pcgHash(frame * 1664525u + 1013904223u));
 
-    uint numGems = scene.counts.y;
-    uint numLights = scene.counts.x;
-    if (numGems == 0u || numLights == 0u) return;
-
-    // 1. Pick a spotlight in proportion to its photon weight
-    float totalLightW = 0.0;
-    for (uint i = 0u; i < numLights; ++i) {
-        totalLightW += max(scene.lights[i].colorAndPower.w, 0.0);
-    }
-    if (totalLightW <= 0.0) return;
-
-    float rLight = rand01(seed) * totalLightW;
-    uint lightIdx = numLights - 1u;
-    float accW = 0.0;
-    for (uint i = 0u; i < numLights; ++i) {
-        accW += max(scene.lights[i].colorAndPower.w, 0.0);
-        if (rLight <= accW) {
-            lightIdx = i;
-            break;
-        }
-    }
-    Light light = scene.lights[lightIdx];
-    float lightProb = max(light.colorAndPower.w, 0.0) / totalLightW;
-    vec3 lightPos = light.posAndRadius.xyz;
-
-    // 2. Pick a gem in proportion to the solid angle of its bounding cone, then a direction
-    //    uniformly inside that cone. Photons are only ever aimed at gems: everything else is
-    //    lit directly by the path tracer.
-    float coneSolidAngle[MAX_GEM_TARGETS];
-    float totalSolidAngle = 0.0;
-    for (uint g = 0u; g < numGems; ++g) {
-        vec3 axis;
-        float cosMax, dist;
-        gemCone(lightPos, g, axis, cosMax, dist);
-        coneSolidAngle[g] = TWO_PI * (1.0 - cosMax);
-        totalSolidAngle += coneSolidAngle[g];
-    }
-
-    float rGem = rand01(seed) * totalSolidAngle;
-    uint gemIdx = numGems - 1u;
-    float accG = 0.0;
-    for (uint g = 0u; g < numGems; ++g) {
-        accG += coneSolidAngle[g];
-        if (rGem <= accG) {
-            gemIdx = g;
-            break;
-        }
-    }
-
-    vec3 coneAxis;
-    float cosMax, distToGem;
-    gemCone(lightPos, gemIdx, coneAxis, cosMax, distToGem);
-    vec3 b1, b2;
-    buildONB(coneAxis, b1, b2);
-
-    vec2 uCone = rand2(seed);
-    float cosTheta = mix(cosMax, 1.0, uCone.x);
-    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
-    float phi = TWO_PI * uCone.y;
-    vec3 rayDir = normalize(b1 * (cos(phi) * sinTheta) + b2 * (sin(phi) * sinTheta) + coneAxis * cosTheta);
-
-    // Where cones overlap a direction can be produced through several gems. Its true density is
-    // (number of cones containing it) / totalSolidAngle, since each cone is chosen with
-    // probability coneSolidAngle / totalSolidAngle and sampled with density 1 / coneSolidAngle.
-    float coverage = 0.0;
-    for (uint g = 0u; g < numGems; ++g) {
-        vec3 axis;
-        float cMax, dist;
-        gemCone(lightPos, g, axis, cMax, dist);
-        if (dot(rayDir, axis) >= cMax) coverage += 1.0;
-    }
-    float dirPdf = max(coverage, 1.0) / totalSolidAngle;
-
-    // Emit from a point on the light's disc so caustic edges are as soft as the shadows
-    vec2 uDisc = rand2(seed);
-    float dRad = sqrt(uDisc.x) * light.posAndRadius.w;
-    float dPhi = TWO_PI * uDisc.y;
-    vec3 rayOrigin = lightPos + (b1 * cos(dPhi) + b2 * sin(dPhi)) * dRad;
-
-    // 3. One wavelength per photon, stratified over the visible spectrum
+    // One wavelength per photon, stratified over the visible spectrum
     float strata = (float(tid & 63u) + rand01(seed)) * (1.0 / 64.0);
     float lambdaNm = 390.0 + strata * 300.0;
 
-    // Photon weight such that summing (weight * rgb) over all photons landing in a texel and
-    // dividing by (photon count * texel area) gives irradiance in the same units as the direct
-    // lighting, light colour * cos / (d^2 + softening).
-    float falloffMatch = (distToGem * distToGem) / (distToGem * distToGem + LIGHT_SOFTENING);
-    float throughput = falloffMatch / (lightProb * dirPdf);
+    vec3 rayOrigin;
+    vec3 rayDir;
+    vec3 photonColor;
+    float throughput;
+    vec3 hazeColor = vec3(1.0); // colour a studio photon deposits in the haze; see below
+
+    // The first BEAM_PHOTONS invocations belong to the beam, the rest to the studio lights
+    bool isBeam = tid < uint(BEAM_PHOTONS);
+    if (isBeam) {
+        float irradiance = scene.beamDirAndPower.w;
+        if (irradiance <= 0.0) return;
+
+        // Collimated: every photon leaves a point on the source disc along the beam axis
+        float radius = scene.beamOriginAndRadius.w;
+        rayDir = normalize(scene.beamDirAndPower.xyz);
+        vec3 b1, b2;
+        buildONB(rayDir, b1, b2);
+        vec2 uDisc = rand2(seed);
+        float dRad = sqrt(uDisc.x) * radius;
+        float dPhi = TWO_PI * uDisc.y;
+        rayOrigin = scene.beamOriginAndRadius.xyz + (b1 * cos(dPhi) + b2 * sin(dPhi)) * dRad;
+
+        // The beam carries irradiance * disc area. Sums are later divided by CAUSTIC_PHOTONS,
+        // the number of studio photons, hence the ratio.
+        throughput = irradiance * PI * radius * radius * (CAUSTIC_PHOTONS / BEAM_PHOTONS);
+        photonColor = wavelengthToRGB(lambdaNm);
+    } else {
+        uint numGems = scene.counts.y;
+        uint numLights = scene.counts.x;
+        if (numGems == 0u || numLights == 0u) return;
+
+        // 1. Pick a spotlight in proportion to its photon weight
+        float totalLightW = 0.0;
+        for (uint i = 0u; i < numLights; ++i) {
+            totalLightW += max(scene.lights[i].colorAndPower.w, 0.0);
+        }
+        if (totalLightW <= 0.0) return;
+
+        float rLight = rand01(seed) * totalLightW;
+        uint lightIdx = numLights - 1u;
+        float accW = 0.0;
+        for (uint i = 0u; i < numLights; ++i) {
+            accW += max(scene.lights[i].colorAndPower.w, 0.0);
+            if (rLight <= accW) {
+                lightIdx = i;
+                break;
+            }
+        }
+        Light light = scene.lights[lightIdx];
+        float lightProb = max(light.colorAndPower.w, 0.0) / totalLightW;
+        vec3 lightPos = light.posAndRadius.xyz;
+
+        // 2. Pick a gem in proportion to the solid angle of its bounding cone, then a direction
+        //    uniformly inside that cone. Photons are only ever aimed at gems: everything else is
+        //    lit directly by the path tracer.
+        float coneSolidAngle[MAX_GEM_TARGETS];
+        float totalSolidAngle = 0.0;
+        for (uint g = 0u; g < numGems; ++g) {
+            vec3 axis;
+            float cosMax, dist;
+            gemCone(lightPos, g, axis, cosMax, dist);
+            coneSolidAngle[g] = TWO_PI * (1.0 - cosMax);
+            totalSolidAngle += coneSolidAngle[g];
+        }
+
+        float rGem = rand01(seed) * totalSolidAngle;
+        uint gemIdx = numGems - 1u;
+        float accG = 0.0;
+        for (uint g = 0u; g < numGems; ++g) {
+            accG += coneSolidAngle[g];
+            if (rGem <= accG) {
+                gemIdx = g;
+                break;
+            }
+        }
+
+        vec3 coneAxis;
+        float cosMax, distToGem;
+        gemCone(lightPos, gemIdx, coneAxis, cosMax, distToGem);
+        vec3 b1, b2;
+        buildONB(coneAxis, b1, b2);
+
+        vec2 uCone = rand2(seed);
+        float cosTheta = mix(cosMax, 1.0, uCone.x);
+        float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+        float phi = TWO_PI * uCone.y;
+        rayDir = normalize(b1 * (cos(phi) * sinTheta) + b2 * (sin(phi) * sinTheta) + coneAxis * cosTheta);
+
+        // Where cones overlap a direction can be produced through several gems. Its true density is
+        // (number of cones containing it) / totalSolidAngle, since each cone is chosen with
+        // probability coneSolidAngle / totalSolidAngle and sampled with density 1 / coneSolidAngle.
+        float coverage = 0.0;
+        for (uint g = 0u; g < numGems; ++g) {
+            vec3 axis;
+            float cMax, dist;
+            gemCone(lightPos, g, axis, cMax, dist);
+            if (dot(rayDir, axis) >= cMax) coverage += 1.0;
+        }
+        float dirPdf = max(coverage, 1.0) / totalSolidAngle;
+
+        // Emit from a point on the light's disc so caustic edges are as soft as the shadows
+        vec2 uDisc = rand2(seed);
+        float dRad = sqrt(uDisc.x) * light.posAndRadius.w;
+        float dPhi = TWO_PI * uDisc.y;
+        rayOrigin = lightPos + (b1 * cos(dPhi) + b2 * sin(dPhi)) * dRad;
+
+        // 3. Photon weight such that summing (weight * rgb) over all photons landing in a texel and
+        // dividing by (photon count * texel area) gives irradiance in the same units as the direct
+        // lighting, light colour * cos / (d^2 + softening).
+        float falloffMatch = (distToGem * distToGem) / (distToGem * distToGem + LIGHT_SOFTENING);
+        throughput = falloffMatch / (lightProb * dirPdf);
+        photonColor = wavelengthToRGB(lambdaNm) * light.colorAndPower.xyz;
+        hazeColor = light.colorAndPower.xyz;
+
+    }
     float minThroughput = throughput * 0.004;
-    vec3 photonColor = wavelengthToRGB(lambdaNm) * light.colorAndPower.xyz;
+
+    // Only some photons are recorded in the haze, with their weight raised to compensate:
+    // depositing is costly, and the haze, which the eye integrates along its line of sight,
+    // needs far fewer of them than the caustics do. One studio photon in HAZE_STUDIO_STRIDE
+    // is recorded. Beam photons all are, except that their identical way in to the first
+    // facet is recorded for one in HAZE_BEAM_ENTRY_STRIDE only.
+    float hazeWeight = 1.0;
+    float hazeEntryWeight = (rand01(seed) < 1.0 / HAZE_BEAM_ENTRY_STRIDE)
+                                ? HAZE_BEAM_ENTRY_STRIDE * HAZE_BEAM_ENTRY_GAIN : 0.0;
+    if (!isBeam) {
+        hazeWeight = (rand01(seed) < 1.0 / HAZE_STUDIO_STRIDE) ? HAZE_STUDIO_STRIDE : 0.0;
+    }
+
+    // In the haze a studio photon stands for the whole spectrum rather than its own wavelength:
+    // it deposits the light's colour, filtered by the RGB absorption of the stones it crossed.
+    // The glow in the fog is too soft to show dispersion, and single-wavelength deposits from
+    // the few photons recorded there would flicker in colour. The beam stays spectral.
+    float absorbed = 1.0; // spectral absorption so far, to be divided out of the throughput
 
     bool hitAnyGem = false;
     bool insideGem = false;
@@ -203,25 +309,41 @@ void main() {
                               rayOrigin, 0.0006, rayDir, 30.0);
         while (rayQueryProceedEXT(rq)) {}
 
-        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-            break;
+        bool hitSomething =
+            rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+        float hitT = hitSomething ? rayQueryGetIntersectionTEXT(rq, true) : 30.0;
+
+        // Haze shows the beam along its whole length, and studio light once a gem has
+        // redirected it. (The studio lights' own glow in the haze is left out: it would be a
+        // uniform fog over the whole set.)
+        if (!insideGem && (isBeam || hitAnyGem)) {
+            float w = hitAnyGem ? hazeWeight : hazeEntryWeight;
+            if (w > 0.0) {
+                vec3 rgb = isBeam ? photonColor * throughput
+                                  : hazeColor * (throughput / max(absorbed, 1e-4));
+                depositHaze(rayOrigin, rayDir, hitT, rgb * w, isBeam, seed);
+            }
         }
+        if (!hitSomething) break;
 
         uint instIdx;
         MeshInfo info;
         vec3 hitPos, outwardN, localDir;
         getHitGeometry(rq, rayDir, instIdx, info, hitPos, outwardN, localDir);
-        float hitT = rayQueryGetIntersectionTEXT(rq, true);
 
         if (insideGem) {
             float sigma = evalSpectralAbsorption(materials[currentMatId], lambdaNm, localDir);
-            throughput *= exp(-sigma * hitT);
+            float transmitted = exp(-sigma * hitT);
+            throughput *= transmitted;
+            absorbed *= transmitted;
+            hazeColor *= exp(-evalAbsorptionRGB(materials[currentMatId], localDir) * hitT);
             if (throughput < minThroughput) break;
         }
 
-        // Landed on the tabletop: it is a caustic photon only if a gem redirected it
+        // Landed on the tabletop. Studio light counts only if a gem redirected it (the path
+        // tracer lights the table directly); the beam has no other way of lighting the table.
         if (instIdx == 0u) {
-            if (hitAnyGem && hitPos.y > -0.02 && outwardN.y > 0.5) {
+            if ((hitAnyGem || isBeam) && hitPos.y > -0.02 && outwardN.y > 0.5) {
                 splatCaustic(hitPos.xz, photonColor * throughput);
             }
             break;

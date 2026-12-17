@@ -19,6 +19,8 @@ file(MAKE_DIRECTORY "${SHADER_OUT_DIR}")
 set(SHADERS
     caustic_trace.comp
     caustic_resolve.comp
+    haze_resolve.comp
+    haze_march.comp
     raygen.rgen
     closesthit.rchit
     miss.rmiss

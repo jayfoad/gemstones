@@ -69,9 +69,11 @@ public:
     Buffer createDeviceBufferWithData(const void* data, VkDeviceSize size,
                                       VkBufferUsageFlags usage) const;
 
+    // depth > 1 creates a 3D image
     Image createImage(uint32_t width, uint32_t height, VkFormat format,
                       VkImageUsageFlags usage,
-                      VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) const;
+                      VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                      uint32_t depth = 1) const;
     void destroyImage(Image& img) const;
 
     VkCommandBuffer beginOneTimeCommands() const;

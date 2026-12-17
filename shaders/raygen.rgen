@@ -367,6 +367,7 @@ void main() {
     vec3 currWorldPos = vec3(0.0);
     vec3 prevWorldPos = vec3(0.0);
     float dynamicMask = 0.0;
+    float primaryDepth = 100.0; // distance to the first surface; the haze pass marches up to it
 
     vec3 camRight = scene.invView[0].xyz;
     vec3 camUp = scene.invView[1].xyz;
@@ -423,6 +424,7 @@ void main() {
         int matType = int(mat.albedoAndType.w + 0.5);
 
         if (s == 0) {
+            primaryDepth = hit.hitT;
             // Where this surface point is now and was in the previous frame
             currWorldPos = hit.hitPos;
             prevWorldPos = (scene.prevFromCurr[hit.instIdx] * vec4(hit.hitPos, 1.0)).xyz;
@@ -498,10 +500,11 @@ void main() {
     vec4 currClip = scene.viewProj * vec4(currWorldPos, 1.0);
     vec4 prevClip = scene.prevViewProj * vec4(prevWorldPos, 1.0);
     vec2 motion = vec2(0.0);
-    float valid = 0.0;
+    bool valid = false;
     if (currClip.w > 1e-3 && prevClip.w > 1e-3) {
         motion = (prevClip.xy / prevClip.w - currClip.xy / currClip.w) * 0.5;
-        valid = 1.0;
+        valid = true;
     }
-    imageStore(gbufMetaImg, pixel, vec4(motion, valid, dynamicMask));
+    // z: distance to the first surface, or negative where the motion vector is unusable
+    imageStore(gbufMetaImg, pixel, vec4(motion, valid ? primaryDepth : -1.0, dynamicMask));
 }

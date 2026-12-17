@@ -1,0 +1,52 @@
+#version 460
+
+// Turns this frame's photon deposits into fluence and blends them into the haze volume. It also
+// zeroes the deposits it has read, leaving the accumulation buffer clear for the next frame.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+#include "common.glsl"
+
+layout(set = 0, binding = 0) uniform SceneBlock {
+    SceneData scene;
+};
+layout(set = 0, binding = 1, std430) buffer HazeAccumBuffer {
+    uint hazeAccum[];
+};
+layout(set = 0, binding = 2, rgba16f) uniform image3D hazeVolume;
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(coord, ivec3(HAZE_RES)))) return;
+
+    uint base = ((uint(coord.z) * HAZE_RES.y + uint(coord.y)) * HAZE_RES.x + uint(coord.x)) * 3u;
+    uvec3 deposits = uvec3(hazeAccum[base + 0u], hazeAccum[base + 1u], hazeAccum[base + 2u]);
+    uint frame = uint(scene.dofParams.w);
+    vec3 prev = imageLoad(hazeVolume, coord).rgb;
+
+    // Most of the volume is empty and stays empty
+    if (deposits == uvec3(0u) && prev == vec3(0.0)) return;
+
+    hazeAccum[base + 0u] = 0u;
+    hazeAccum[base + 1u] = 0u;
+    hazeAccum[base + 2u] = 0u;
+    vec3 sum = vec3(deposits);
+
+    // Sum of (photon weight * path length) -> fluence: divide by the photon count and the
+    // volume of one voxel. The units match the caustic map's irradiance.
+    float voxelVolume = HAZE_VOXEL * HAZE_VOXEL * HAZE_VOXEL;
+    vec3 curr = sum / (HAZE_FP_SCALE * CAUSTIC_PHOTONS * voxelVolume);
+
+    // The photon tracer has already weighted each deposit by the density of the haze where it
+    // was made. All that is left is to let everything die away before the sides of the grid.
+    vec3 pos = HAZE_MIN + (vec3(coord) + 0.5) * HAZE_VOXEL;
+    float fade = smoothstep(HAZE_MAX.x, 0.8 * HAZE_MAX.x, length(pos.xz));
+    curr = min(curr * fade, vec3(30000.0));
+
+    if (frame == 0u) prev = curr;
+    float alpha = (frame < 6u) ? 0.5 : 0.25;
+    vec3 result = mix(prev, curr, alpha);
+    // Let what is left of a beam that has moved on die out completely
+    if (max(result.r, max(result.g, result.b)) < 1e-4) result = vec3(0.0);
+    imageStore(hazeVolume, coord, vec4(result, 1.0));
+}

@@ -11,6 +11,8 @@ layout(set = 0, binding = 1, rgba16f) readonly uniform image2D rawHdrImg;
 layout(set = 0, binding = 2, rgba32f) readonly uniform image2D gbufMetaImg;
 layout(set = 0, binding = 3) uniform sampler2D prevHistoryTex;
 layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D currHistoryImg;
+layout(set = 0, binding = 5, rgba16f) readonly uniform image2D hazeImg;
+layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D compositeImg;
 
 // Reversible luminance compression so that HDR glints do not dominate the statistics
 vec3 compressHDR(vec3 c) {
@@ -21,6 +23,26 @@ vec3 compressHDR(vec3 c) {
 vec3 decompressHDR(vec3 c) {
     float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
     return c / max(1.0 - l, 0.02);
+}
+
+// Haze is traced for the top-left pixel of every 2x2 block. The other three pixels blend the
+// haze pixels around them, favouring those whose surface lies at a similar distance, so that
+// haze behind a gem does not bleed over the gem's outline.
+vec3 upsampleHaze(ivec2 coord, float depth) {
+    ivec2 hazeDim = imageSize(hazeImg);
+    ivec2 base = coord / 2;
+    ivec2 odd = coord & 1;
+    vec3 sum = vec3(0.0);
+    float weightSum = 0.0;
+    for (int dy = 0; dy <= odd.y; ++dy) {
+        for (int dx = 0; dx <= odd.x; ++dx) {
+            vec4 h = imageLoad(hazeImg, min(base + ivec2(dx, dy), hazeDim - ivec2(1)));
+            float w = 1.0 / (0.02 + abs(h.a - depth) / depth);
+            sum += h.rgb * w;
+            weightSum += w;
+        }
+    }
+    return sum / weightSum;
 }
 
 void main() {
@@ -36,7 +58,7 @@ void main() {
     bool isGem = meta.w > 0.5;
 
     vec2 prevUV = (vec2(coord) + 0.5) / vec2(dim) + meta.xy;
-    if (meta.z < 0.5 ||
+    if (meta.z <= 0.0 ||
         any(lessThanEqual(prevUV, vec2(0.001))) || any(greaterThanEqual(prevUV, vec2(0.999)))) {
         frame = 0u; // no usable history: take the new sample as it is
     }
@@ -81,4 +103,9 @@ void main() {
     }
 
     imageStore(currHistoryImg, coord, vec4(blended, 1.0));
+
+    // The haze is added after accumulation and kept out of the history. It hangs in the air in
+    // front of the surfaces, so reprojecting it with their motion would smear it.
+    vec3 haze = upsampleHaze(coord, (meta.z > 0.0) ? meta.z : 100.0);
+    imageStore(compositeImg, coord, vec4(blended + haze, 1.0));
 }

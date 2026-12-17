@@ -47,7 +47,12 @@ private:
     // Keep in sync with CAUSTIC_RES / CAUSTIC_PHOTONS in shaders/common.glsl
     static constexpr uint32_t kCausticRes = 1536;
     static constexpr uint32_t kCausticPhotons = 786432; // spectral photons per frame
-    static constexpr uint32_t kNumTimestamps = 8;
+    // Keep in sync with BEAM_PHOTONS / HAZE_RES in shaders/common.glsl
+    static constexpr uint32_t kBeamPhotons = 98304;
+    static constexpr uint32_t kHazeResX = 224;
+    static constexpr uint32_t kHazeResY = 112;
+    static constexpr uint32_t kHazeResZ = 224;
+    static constexpr uint32_t kNumTimestamps = 9;
     static constexpr uint64_t kAutoPixelBudget = 1600ull * 900ull;
 
     void createSwapchain();
@@ -115,9 +120,15 @@ private:
     std::array<VkImageLayout, kFramesInFlight> causticLayouts_{
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED};
 
+    // Haze: photon accumulation buffer and the 3D fluence volume it is resolved into
+    Buffer hazeAccumBuffer_{};
+    Image hazeVolumeImg_{};
+
     // Full-res & Half-res Render Targets
     Image rawHdrImg_{};
     Image gbufMetaImg_{};
+    Image hazeImg_{};      // half-res haze radiance (rgb) and surface distance (a)
+    Image compositeImg_{}; // accumulated picture plus haze: what bloom and tone mapping read
     std::array<Image, kFramesInFlight> historyImgs_{};
     std::array<VkImageLayout, kFramesInFlight> historyLayouts_{
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED};
@@ -137,6 +148,14 @@ private:
     VkDescriptorSetLayout causticResolveDSL_ = VK_NULL_HANDLE;
     VkPipelineLayout causticResolvePL_ = VK_NULL_HANDLE;
     VkPipeline causticResolvePipe_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout hazeResolveDSL_ = VK_NULL_HANDLE;
+    VkPipelineLayout hazeResolvePL_ = VK_NULL_HANDLE;
+    VkPipeline hazeResolvePipe_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout hazeMarchDSL_ = VK_NULL_HANDLE;
+    VkPipelineLayout hazeMarchPL_ = VK_NULL_HANDLE;
+    VkPipeline hazeMarchPipe_ = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout rtDSL_ = VK_NULL_HANDLE;
     VkPipelineLayout rtPL_ = VK_NULL_HANDLE;
@@ -163,6 +182,8 @@ private:
     VkDescriptorPool descPool_ = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, kFramesInFlight> causticTraceDS_{};
     std::array<VkDescriptorSet, kFramesInFlight> causticResolveDS_{};
+    std::array<VkDescriptorSet, kFramesInFlight> hazeResolveDS_{};
+    std::array<VkDescriptorSet, kFramesInFlight> hazeMarchDS_{};
     std::array<VkDescriptorSet, kFramesInFlight> rtDS_{};
     std::array<VkDescriptorSet, kFramesInFlight> temporalDS_{};
     std::array<VkDescriptorSet, kFramesInFlight> bloomExtractDS_{};

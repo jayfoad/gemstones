@@ -318,6 +318,21 @@ void Scene::update(float t, uint32_t frameIndex, uint32_t width, uint32_t height
         glm::vec4(glm::mix(glm::vec3(1.0f, 0.85f, 0.68f), glm::vec3(0.75f, 0.90f, 1.08f), moodPhase) * 7.0f, 0.06f),
     };
 
+    // --- Beam ---
+    // A pencil of white light that plays slowly over the crown of the centre diamond. It comes
+    // in from the side of the frame, where a beam shows its full length, and fades out for a
+    // while every minute or so.
+    {
+        const float az = camAzimuth + glm::half_pi<float>() + 0.45f * std::sin(t * 0.13f);
+        const float el = glm::radians(52.0f + 10.0f * std::sin(t * 0.09f + 1.0f));
+        const glm::vec3 toSource(std::cos(el) * std::cos(az), std::sin(el), std::cos(el) * std::sin(az));
+        const glm::vec3 target = instances_[4].worldCenter +
+            glm::vec3(0.26f * std::sin(t * 0.31f), 0.10f, 0.26f * std::cos(t * 0.23f));
+        const float envelope = glm::smoothstep(-0.35f, 0.15f, std::sin(t * 0.11f + 1.0f));
+        ubo_.beamOriginAndRadius = glm::vec4(target + toSource * 5.0f, 0.016f);
+        ubo_.beamDirAndPower = glm::vec4(-toSource, 6000.0f * envelope);
+    }
+
     // Pack gemstone bounding spheres for targeted spectral caustic photon emission
     uint32_t gemCount = 0;
     for (const auto& inst : instances_) {

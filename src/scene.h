@@ -43,6 +43,8 @@ struct alignas(16) SceneUBO {
     glm::vec4 dofParams;          // x = focusDist, y = apertureRadius, z = time, w = frameIndex
     glm::vec4 studioMood;         // x = mood phase, y/z = cos/sin of studio azimuth, w = tableRadius
     glm::uvec4 counts;            // x = numLights, y = numGems, z = width, w = height
+    glm::vec4 beamOriginAndRadius; // xyz = centre of the beam's source disc, w = beam radius
+    glm::vec4 beamDirAndPower;     // xyz = direction of travel, w = irradiance inside the beam
     GpuLight lights[kMaxLights];
     GpuGemTarget gems[kMaxGemTargets];
     glm::mat4 prevFromCurr[kMaxInstances]; // per instance: current world position -> previous frame's

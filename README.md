@@ -11,8 +11,14 @@ all moving slowly; there is nothing to control.
 - **Dispersion ("fire")**: each camera ray entering a gem is split into wavelength bands, each
   refracted by its own index of refraction and followed through the stone's internal
   reflections.
-- **Spectral caustics**: about 0.8 million photons per frame are traced from the lights through
+- **Spectral caustics**: about 0.9 million photons per frame are traced from the lights through
   the gems onto the table, where they form coloured patterns of light inside the shadows.
+- **Light in the air**: the photons that draw the caustics also record their flight in a 3D
+  grid, which is ray-marched for every pixel. A narrow beam of white light plays over the
+  centre diamond, and a thin haze shows where it goes: reflected off the facets, and refracted
+  out of the stone as faint fans of colour. A layer of fog lying on the table, like the smoke
+  from dry ice, catches the light the other stones throw down around themselves. The beam
+  fades out for a while every minute or so.
 - **Coloured absorption** in the body of each stone, including a pleochroic one whose colour
   depends on the direction of view.
 - **Reflections** of the gems in the polished table and gold, soft ray-traced shadows, a subtle
