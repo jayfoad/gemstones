@@ -1,0 +1,267 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#include "common.glsl"
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1) uniform SceneBlock {
+    SceneData scene;
+};
+layout(set = 0, binding = 2, std430) readonly buffer VertexBuffer {
+    Vertex vertices[];
+};
+layout(set = 0, binding = 3, std430) readonly buffer IndexBuffer {
+    uint indices[];
+};
+layout(set = 0, binding = 4, std430) readonly buffer MeshInfoBuffer {
+    MeshInfo meshInfos[];
+};
+layout(set = 0, binding = 5, std430) readonly buffer MaterialBuffer {
+    Material materials[];
+};
+layout(set = 0, binding = 6, std430) buffer CausticAccumBuffer {
+    uint causticAccum[]; // 3 * CAUSTIC_RES * CAUSTIC_RES (R, G, B fixed-point)
+};
+
+// Compute flat outward world normal + local ray dir for a committed rayQuery hit
+void getHitGeometry(rayQueryEXT rq, vec3 rayDir,
+                    out uint instIdx, out MeshInfo info, out vec3 hitPos,
+                    out vec3 outwardNormal, out vec3 localDir) {
+    instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+    uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    float t = rayQueryGetIntersectionTEXT(rq, true);
+
+    info = meshInfos[instIdx];
+    uint i0 = indices[info.indexOffset + primIdx * 3u + 0u];
+    uint i1 = indices[info.indexOffset + primIdx * 3u + 1u];
+    uint i2 = indices[info.indexOffset + primIdx * 3u + 2u];
+
+    vec3 p0 = vertices[info.vertexOffset + i0].pos.xyz;
+    vec3 p1 = vertices[info.vertexOffset + i1].pos.xyz;
+    vec3 p2 = vertices[info.vertexOffset + i2].pos.xyz;
+
+    // Exact flat facet normal in object space (guaranteed outward by watertight construction)
+    vec3 objNormal = normalize(cross(p1 - p0, p2 - p0));
+
+    mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+    mat4x3 w2o = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
+
+    // Transform normal by inverse-transpose of 3x3 linear part (= transpose of w2o's 3x3)
+    mat3 w2o3 = mat3(w2o);
+    outwardNormal = normalize(transpose(w2o3) * objNormal);
+    localDir = normalize(w2o3 * rayDir);
+    hitPos = rayQueryGetWorldRayOriginEXT(rq) + rayDir * t;
+}
+
+// Deposit a photon into the fixed-point accumulation buffer with bilinear weights
+void splatCaustic(vec2 worldXZ, vec3 rgb) {
+    vec2 uv = worldToCausticUV(worldXZ);
+    if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998) return;
+
+    vec3 value = min(max(rgb, vec3(0.0)), vec3(4000.0)) * CAUSTIC_FP_SCALE;
+    vec2 fc = uv * float(CAUSTIC_RES) - 0.5;
+    ivec2 p0 = ivec2(floor(fc));
+    vec2 f = fc - vec2(p0);
+
+    float w[4] = float[4](
+        (1.0 - f.x) * (1.0 - f.y),
+        f.x * (1.0 - f.y),
+        (1.0 - f.x) * f.y,
+        f.x * f.y
+    );
+    ivec2 offsets[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+    for (int i = 0; i < 4; ++i) {
+        ivec2 c = p0 + offsets[i];
+        if (c.x >= 0 && c.x < int(CAUSTIC_RES) && c.y >= 0 && c.y < int(CAUSTIC_RES)) {
+            uint base = (uint(c.y) * CAUSTIC_RES + uint(c.x)) * 3u;
+            uvec3 val = uvec3(value * w[i] + 0.5);
+            if (val.r > 0u) atomicAdd(causticAccum[base + 0u], val.r);
+            if (val.g > 0u) atomicAdd(causticAccum[base + 1u], val.g);
+            if (val.b > 0u) atomicAdd(causticAccum[base + 2u], val.b);
+        }
+    }
+}
+
+// Cone from a light that encloses a gem's bounding sphere
+void gemCone(vec3 lightPos, uint g, out vec3 axis, out float cosMax, out float dist) {
+    vec3 toGem = scene.gems[g].centerAndRadius.xyz - lightPos;
+    dist = max(length(toGem), 0.1);
+    axis = toGem / dist;
+    float radius = scene.gems[g].centerAndRadius.w * 1.04;
+    float sinMax2 = min((radius * radius) / (dist * dist), 0.99);
+    cosMax = sqrt(1.0 - sinMax2);
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint frame = uint(scene.dofParams.w);
+    uint seed = pcgHash(tid ^ pcgHash(frame * 1664525u + 1013904223u));
+
+    uint numGems = scene.counts.y;
+    uint numLights = scene.counts.x;
+    if (numGems == 0u || numLights == 0u) return;
+
+    // 1. Pick a spotlight in proportion to its photon weight
+    float totalLightW = 0.0;
+    for (uint i = 0u; i < numLights; ++i) {
+        totalLightW += max(scene.lights[i].colorAndPower.w, 0.0);
+    }
+    if (totalLightW <= 0.0) return;
+
+    float rLight = rand01(seed) * totalLightW;
+    uint lightIdx = numLights - 1u;
+    float accW = 0.0;
+    for (uint i = 0u; i < numLights; ++i) {
+        accW += max(scene.lights[i].colorAndPower.w, 0.0);
+        if (rLight <= accW) {
+            lightIdx = i;
+            break;
+        }
+    }
+    Light light = scene.lights[lightIdx];
+    float lightProb = max(light.colorAndPower.w, 0.0) / totalLightW;
+    vec3 lightPos = light.posAndRadius.xyz;
+
+    // 2. Pick a gem in proportion to the solid angle of its bounding cone, then a direction
+    //    uniformly inside that cone. Photons are only ever aimed at gems: everything else is
+    //    lit directly by the path tracer.
+    float coneSolidAngle[MAX_GEM_TARGETS];
+    float totalSolidAngle = 0.0;
+    for (uint g = 0u; g < numGems; ++g) {
+        vec3 axis;
+        float cosMax, dist;
+        gemCone(lightPos, g, axis, cosMax, dist);
+        coneSolidAngle[g] = TWO_PI * (1.0 - cosMax);
+        totalSolidAngle += coneSolidAngle[g];
+    }
+
+    float rGem = rand01(seed) * totalSolidAngle;
+    uint gemIdx = numGems - 1u;
+    float accG = 0.0;
+    for (uint g = 0u; g < numGems; ++g) {
+        accG += coneSolidAngle[g];
+        if (rGem <= accG) {
+            gemIdx = g;
+            break;
+        }
+    }
+
+    vec3 coneAxis;
+    float cosMax, distToGem;
+    gemCone(lightPos, gemIdx, coneAxis, cosMax, distToGem);
+    vec3 b1, b2;
+    buildONB(coneAxis, b1, b2);
+
+    vec2 uCone = rand2(seed);
+    float cosTheta = mix(cosMax, 1.0, uCone.x);
+    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+    float phi = TWO_PI * uCone.y;
+    vec3 rayDir = normalize(b1 * (cos(phi) * sinTheta) + b2 * (sin(phi) * sinTheta) + coneAxis * cosTheta);
+
+    // Where cones overlap a direction can be produced through several gems. Its true density is
+    // (number of cones containing it) / totalSolidAngle, since each cone is chosen with
+    // probability coneSolidAngle / totalSolidAngle and sampled with density 1 / coneSolidAngle.
+    float coverage = 0.0;
+    for (uint g = 0u; g < numGems; ++g) {
+        vec3 axis;
+        float cMax, dist;
+        gemCone(lightPos, g, axis, cMax, dist);
+        if (dot(rayDir, axis) >= cMax) coverage += 1.0;
+    }
+    float dirPdf = max(coverage, 1.0) / totalSolidAngle;
+
+    // Emit from a point on the light's disc so caustic edges are as soft as the shadows
+    vec2 uDisc = rand2(seed);
+    float dRad = sqrt(uDisc.x) * light.posAndRadius.w;
+    float dPhi = TWO_PI * uDisc.y;
+    vec3 rayOrigin = lightPos + (b1 * cos(dPhi) + b2 * sin(dPhi)) * dRad;
+
+    // 3. One wavelength per photon, stratified over the visible spectrum
+    float strata = (float(tid & 63u) + rand01(seed)) * (1.0 / 64.0);
+    float lambdaNm = 390.0 + strata * 300.0;
+
+    // Photon weight such that summing (weight * rgb) over all photons landing in a texel and
+    // dividing by (photon count * texel area) gives irradiance in the same units as the direct
+    // lighting, light colour * cos / (d^2 + softening).
+    float falloffMatch = (distToGem * distToGem) / (distToGem * distToGem + LIGHT_SOFTENING);
+    float throughput = falloffMatch / (lightProb * dirPdf);
+    float minThroughput = throughput * 0.004;
+    vec3 photonColor = wavelengthToRGB(lambdaNm) * light.colorAndPower.xyz;
+
+    bool hitAnyGem = false;
+    bool insideGem = false;
+    uint currentMatId = 0u;
+
+    // 4. Follow the photon through refraction, total internal reflection and facet reflection
+    for (int bounce = 0; bounce < 12; ++bounce) {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xFF,
+                              rayOrigin, 0.0006, rayDir, 30.0);
+        while (rayQueryProceedEXT(rq)) {}
+
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            break;
+        }
+
+        uint instIdx;
+        MeshInfo info;
+        vec3 hitPos, outwardN, localDir;
+        getHitGeometry(rq, rayDir, instIdx, info, hitPos, outwardN, localDir);
+        float hitT = rayQueryGetIntersectionTEXT(rq, true);
+
+        if (insideGem) {
+            float sigma = evalSpectralAbsorption(materials[currentMatId], lambdaNm, localDir);
+            throughput *= exp(-sigma * hitT);
+            if (throughput < minThroughput) break;
+        }
+
+        // Landed on the tabletop: it is a caustic photon only if a gem redirected it
+        if (instIdx == 0u) {
+            if (hitAnyGem && hitPos.y > -0.02 && outwardN.y > 0.5) {
+                splatCaustic(hitPos.xz, photonColor * throughput);
+            }
+            break;
+        }
+
+        Material mat = materials[info.materialId];
+        if (int(mat.albedoAndType.w + 0.5) != 2) {
+            break; // absorbed by the gold
+        }
+
+        bool entering = dot(rayDir, outwardN) < 0.0;
+        vec3 N = entering ? outwardN : -outwardN;
+        float nGem = evalCauchyIOR(mat.absorptionAndIor.w, mat.altAbsorpAndDisp.w, lambdaNm);
+        float etaI = entering ? 1.0 : nGem;
+        float etaT = entering ? nGem : 1.0;
+
+        float cosThetaI = clamp(dot(-rayDir, N), 0.0, 1.0);
+        float F = fresnelDielectric(cosThetaI, etaI, etaT);
+        vec3 refr = refract(rayDir, N, etaI / etaT);
+
+        bool doReflect;
+        if (!hitAnyGem && entering) {
+            // First facet: send a fixed share of photons into each branch so the faint
+            // reflection caustics are sampled as well as the refracted ones
+            const float reflProb = 0.15;
+            doReflect = rand01(seed) < reflProb;
+            throughput *= doReflect ? (F / reflProb) : ((1.0 - F) / (1.0 - reflProb));
+        } else {
+            doReflect = rand01(seed) < F;
+        }
+
+        hitAnyGem = true;
+        if (doReflect || dot(refr, refr) < 1e-6) {
+            rayDir = normalize(reflect(rayDir, N));
+            rayOrigin = hitPos + N * 0.0008;
+        } else {
+            rayDir = normalize(refr);
+            rayOrigin = hitPos - N * 0.0008;
+            insideGem = entering;
+            if (entering) currentMatId = info.materialId;
+        }
+    }
+}

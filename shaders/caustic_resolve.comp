@@ -1,0 +1,49 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#include "common.glsl"
+
+layout(set = 0, binding = 0) uniform SceneBlock {
+    SceneData scene;
+};
+layout(set = 0, binding = 1, std430) readonly buffer CausticAccumBuffer {
+    uint causticAccum[];
+};
+layout(set = 0, binding = 2, rgba16f) readonly uniform image2D prevCausticImg;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D currCausticImg;
+
+vec3 readAccum(ivec2 p) {
+    p = clamp(p, ivec2(0), ivec2(int(CAUSTIC_RES) - 1));
+    uint base = (uint(p.y) * CAUSTIC_RES + uint(p.x)) * 3u;
+    return vec3(
+        float(causticAccum[base + 0u]),
+        float(causticAccum[base + 1u]),
+        float(causticAccum[base + 2u])
+    );
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= int(CAUSTIC_RES) || coord.y >= int(CAUSTIC_RES)) return;
+
+    // Small reconstruction filter on top of the bilinear splat
+    const float w1D[3] = float[3](0.22, 0.56, 0.22);
+    vec3 filtered = vec3(0.0);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            filtered += readAccum(coord + ivec2(dx, dy)) * (w1D[dx + 1] * w1D[dy + 1]);
+        }
+    }
+
+    // Photon sum -> irradiance: divide by the photon count and the area of one texel
+    float texelSize = 2.0 * CAUSTIC_EXTENT / float(CAUSTIC_RES);
+    vec3 curr = filtered / (CAUSTIC_FP_SCALE * CAUSTIC_PHOTONS * texelSize * texelSize);
+
+    uint frame = uint(scene.dofParams.w);
+    vec3 prev = (frame == 0u) ? curr : imageLoad(prevCausticImg, coord).rgb;
+    float alpha = (frame < 6u) ? 0.5 : 0.22;
+    vec3 result = mix(prev, curr, alpha);
+
+    imageStore(currCausticImg, coord, vec4(result, 1.0));
+}

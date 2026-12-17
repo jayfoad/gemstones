@@ -1,0 +1,507 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_scalar_block_layout : require
+
+#include "common.glsl"
+
+struct HitPayload {
+    vec3 hitPos;
+    float hitT;
+    vec3 outwardNormal;
+    uint instIdx;
+    vec3 localDir;
+    uint flags;
+};
+
+layout(location = 0) rayPayloadEXT HitPayload payload;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1) uniform SceneBlock {
+    SceneData scene;
+};
+layout(set = 0, binding = 2, std430) readonly buffer VertexBuffer {
+    Vertex vertices[];
+};
+layout(set = 0, binding = 3, std430) readonly buffer IndexBuffer {
+    uint indices[];
+};
+layout(set = 0, binding = 4, std430) readonly buffer MeshInfoBuffer {
+    MeshInfo meshInfos[];
+};
+layout(set = 0, binding = 5, std430) readonly buffer MaterialBuffer {
+    Material materials[];
+};
+layout(set = 0, binding = 6) uniform sampler2D causticTex;
+layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D rawHdrImg;
+layout(set = 0, binding = 8, rgba32f) writeonly uniform image2D gbufMetaImg;
+
+// Camera samples per pixel per frame; the temporal pass accumulates them over many frames.
+const int SPP = 1;
+// Wavelength bands traced into a gem per camera sample (stratified across the visible spectrum).
+const int GEM_BANDS = 4;
+const int GEM_MAX_BOUNCES = 10;
+
+const float LAMBDA_MIN = 390.0;
+const float LAMBDA_RANGE = 300.0;
+
+// Per-pixel low-discrepancy sequences over time. Each dimension is a Weyl sequence
+// (hash + n * irrational, in 32-bit fixed point), so the samples a pixel receives over the
+// frames the temporal pass accumulates are evenly spread rather than merely random. That
+// matters most for edge antialiasing, depth of field and wavelength.
+uint gPixelKey = 0u;
+
+float weyl(uint dim, uint n) {
+    const uint kAlpha[4] = uint[4](
+        0xC13FA9A9u, 0x91E10DA6u,   // R2 sequence: sub-pixel jitter
+        0x6A09E667u, 0xBB67AE85u);  // frac(sqrt(2)), frac(sqrt(3)): lens
+    uint h = pcgHash(gPixelKey + dim * 0x9E3779B9u);
+    return min(float(h + n * kAlpha[dim]) * (1.0 / 4294967296.0), 0.99999994);
+}
+
+void traceScene(vec3 origin, vec3 dir, float tMin, float tMax) {
+    payload.hitT = -1.0;
+    payload.instIdx = 0xFFFFFFFFu;
+    payload.flags = 0u;
+    traceRayEXT(topLevelAS, gl_RayFlagsOpaqueEXT, 0xFF, 0, 0, 0,
+                origin, tMin, dir, tMax, 0);
+}
+
+// Any-hit visibility test: the closest-hit shader is skipped, the miss shader marks "visible".
+bool occluded(vec3 origin, vec3 dir, float tMax) {
+    payload.hitT = 1.0;
+    traceRayEXT(topLevelAS,
+                gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                0xFF, 0, 0, 0, origin, 0.002, dir, tMax, 0);
+    return payload.hitT > 0.0;
+}
+
+// One spotlight's contribution at an opaque surface point.
+// Gems block shadow rays completely: the light they pass on arrives through the caustic map.
+//   soft:     sample a random point on the light's disc (soft shadow) instead of its centre
+//   shadowed: trace a shadow ray at all
+vec3 evalLight(uint i, vec3 P, vec3 N, vec3 V, bool metal, vec3 albedo, float roughness, vec3 F0,
+               bool soft, bool shadowed, inout uint seed) {
+    Light light = scene.lights[i];
+    vec3 toC = light.posAndRadius.xyz - P;
+    float distC2 = dot(toC, toC);
+    vec3 toL = toC;
+    if (soft) {
+        vec3 b1, b2;
+        buildONB(toC * inversesqrt(distC2), b1, b2);
+        vec2 u = rand2(seed);
+        float r = sqrt(u.x) * light.posAndRadius.w;
+        float phi = TWO_PI * u.y;
+        toL += (b1 * cos(phi) + b2 * sin(phi)) * r;
+    }
+    float dist = length(toL);
+    vec3 L = toL / dist;
+
+    float NdotL = dot(N, L);
+    if (NdotL <= 0.0) return vec3(0.0);
+    if (shadowed && occluded(P + N * 0.002, L, dist - 0.02)) return vec3(0.0);
+
+    float NdotV = max(dot(N, V), 0.001);
+    vec3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+
+    float D = distributionGGX(NdotH, roughness);
+    float G = geometrySmith(NdotV, NdotL, roughness);
+    vec3 F = fresnelSchlick(VdotH, F0);
+
+    vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-5);
+    vec3 diff = metal ? vec3(0.0) : (1.0 - F) * albedo * (1.0 / PI);
+
+    float atten = 1.0 / (distC2 + LIGHT_SOFTENING);
+    return (diff + spec) * light.colorAndPower.xyz * (NdotL * atten);
+}
+
+// Direct lighting of an opaque surface: spotlights, plus the caustic irradiance map on the table.
+//   lite = false: every light with a soft shadow (surfaces the camera sees directly)
+//   lite = true:  no random numbers at all, for surfaces seen through gems or in reflections.
+//                 The two main lights get a hard shadow ray, the weak fills are left unshadowed
+//                 at half strength.
+vec3 shadeOpaque(vec3 P, vec3 N, vec3 V, int matType,
+                 vec3 albedo, float roughness, vec3 F0, bool lite, inout uint seed) {
+    vec3 radiance = vec3(0.0);
+    bool metal = (matType == 1);
+
+    for (uint i = 0u; i < scene.counts.x; ++i) {
+        bool mainLight = (i < 2u);
+        vec3 c = evalLight(i, P, N, V, metal, albedo, roughness, F0, !lite, !lite || mainLight, seed);
+        radiance += (lite && !mainLight) ? c * 0.5 : c;
+    }
+
+    if (matType == 0) {
+        vec3 diffuse = albedo * (1.0 - F0) * (1.0 / PI);
+        if (P.y > -0.02) {
+            vec2 cUV = worldToCausticUV(P.xz);
+            if (all(greaterThan(cUV, vec2(0.002))) && all(lessThan(cUV, vec2(0.998)))) {
+                radiance += diffuse * texture(causticTex, cUV).rgb * CAUSTIC_GAIN;
+            }
+        }
+        // A little studio bounce light so that shadows are not pitch black
+        radiance += diffuse * vec3(0.045, 0.050, 0.062);
+    }
+    return radiance;
+}
+
+void getOpaqueSurface(Material mat, int matType, vec3 P,
+                      out vec3 albedo, out float roughness, out vec3 F0) {
+    if (matType == 0) {
+        evalTableSurface(P, albedo, roughness, F0);
+    } else {
+        albedo = mat.albedoAndType.xyz;
+        F0 = albedo;
+        roughness = mat.opticAxisAndRough.w;
+    }
+}
+
+// Paths through gems are traced either at one wavelength (lambdaNm >= 0: that wavelength's index
+// of refraction, weight already multiplied by its colour) or achromatically (lambdaNm < 0: mean
+// index of refraction). The achromatic mode is used for everything seen in a reflection, where
+// dispersion would hardly show but its colour noise would.
+float gemIOR(Material mat, float lambdaNm) {
+    return (lambdaNm < 0.0) ? mat.absorptionAndIor.w
+                            : evalCauchyIOR(mat.absorptionAndIor.w, mat.altAbsorpAndDisp.w, lambdaNm);
+}
+
+// Body colour is applied as RGB absorption in both modes. Absorbing each band by its own
+// spectral coefficient would be more literal, but then the handful of bands traced per frame
+// would have to resolve the absorption spectrum too, and every coloured facet would shimmer.
+vec3 gemTransmittance(Material mat, vec3 localDir, float dist) {
+    return exp(-evalAbsorptionRGB(mat, localDir) * dist);
+}
+
+float maxComponent(vec3 v) {
+    return max(v.r, max(v.g, v.b));
+}
+
+// Follow a ray that starts in air along its single most important route, with no random
+// choices: it refracts into any gem it meets, reflects inside while the reflection is total and
+// leaves at the first facet that lets it out. The weaker branch at each facet is dropped, which
+// is why this is only used for the low-weight tails of the two tracers below.
+vec3 followDominantPath(vec3 rayOrigin, vec3 rayDir, float lambdaNm, vec3 throughput,
+                        bool specularChain, int maxBounces, inout uint seed) {
+    vec3 accum = vec3(0.0);
+    bool insideGem = false;
+    uint currentMatId = 0u;
+    int opaqueBounces = 0;
+
+    for (int bounce = 0; bounce < maxBounces; ++bounce) {
+        traceScene(rayOrigin, rayDir, 0.0005, 60.0);
+
+        if (payload.hitT < 0.0) {
+            accum += throughput * evalStudioEnvironment(rayDir, scene, specularChain);
+            break;
+        }
+
+        HitPayload hit = payload;
+
+        if (insideGem) {
+            throughput *= gemTransmittance(materials[currentMatId], hit.localDir, hit.hitT);
+        }
+        if (maxComponent(throughput) < 0.003) break;
+
+        MeshInfo info = meshInfos[hit.instIdx];
+        Material mat = materials[info.materialId];
+        int matType = int(mat.albedoAndType.w + 0.5);
+
+        if (matType == 2) {
+            bool entering = dot(rayDir, hit.outwardNormal) < 0.0;
+            vec3 N = entering ? hit.outwardNormal : -hit.outwardNormal;
+            float nGem = gemIOR(mat, lambdaNm);
+            float etaI = entering ? 1.0 : nGem;
+            float etaT = entering ? nGem : 1.0;
+
+            float cosThetaI = clamp(dot(-rayDir, N), 0.0, 1.0);
+            float F = fresnelDielectric(cosThetaI, etaI, etaT);
+            vec3 refr = refract(rayDir, N, etaI / etaT);
+
+            if (F > 0.9999 || dot(refr, refr) < 1e-6) {
+                rayDir = normalize(reflect(rayDir, N)); // total internal reflection
+                rayOrigin = hit.hitPos + N * 0.0006;
+            } else {
+                throughput *= (1.0 - F);
+                rayDir = normalize(refr);
+                rayOrigin = hit.hitPos - N * 0.0006;
+                insideGem = entering;
+                if (entering) currentMatId = info.materialId;
+            }
+            specularChain = true;
+        } else {
+            vec3 N = (dot(rayDir, hit.outwardNormal) < 0.0) ? hit.outwardNormal : -hit.outwardNormal;
+            vec3 albedo, F0;
+            float rough;
+            getOpaqueSurface(mat, matType, hit.hitPos, albedo, rough, F0);
+            accum += throughput * shadeOpaque(hit.hitPos, N, -rayDir, matType,
+                                              albedo, rough, F0, true, seed);
+
+            // Allow a single mirror continuation off the table or the gold
+            if (++opaqueBounces > 1) break;
+            throughput *= fresnelSchlick(max(dot(-rayDir, N), 0.0), F0);
+            if (maxComponent(throughput) < 0.012) break;
+            rayOrigin = hit.hitPos + N * 0.001;
+            rayDir = normalize(reflect(rayDir, N));
+            insideGem = false;
+            specularChain = false;
+        }
+    }
+
+    return accum;
+}
+
+// Light arriving along a ray that starts inside a gem, with no random choices.
+// The ray is followed through its internal reflections; wherever part of it can leave the stone
+// that exit ray is traced as well and weighted by the Fresnel transmittance, while the
+// internally reflected part carries on with the remaining weight. Total internal reflection
+// costs nothing, and after one or two partial exits the remainder is negligible.
+vec3 traceGemInterior(vec3 rayOrigin, vec3 rayDir, float lambdaNm, vec3 throughput,
+                      uint matId, inout uint seed) {
+    vec3 accum = vec3(0.0);
+    Material mat = materials[matId];
+    float nGem = gemIOR(mat, lambdaNm);
+
+    for (int bounce = 0; bounce < GEM_MAX_BOUNCES; ++bounce) {
+        traceScene(rayOrigin, rayDir, 0.0005, 60.0);
+        if (payload.hitT < 0.0) {
+            accum += throughput * evalStudioEnvironment(rayDir, scene, true);
+            break;
+        }
+        HitPayload hit = payload;
+
+        throughput *= gemTransmittance(mat, hit.localDir, hit.hitT);
+        if (maxComponent(throughput) < 0.014) break;
+
+        // Anything but this stone's own facet seen from within means another object pokes
+        // into the gem; stop there.
+        if ((hit.flags & 2u) == 0u) {
+            MeshInfo oInfo = meshInfos[hit.instIdx];
+            Material oMat = materials[oInfo.materialId];
+            int oType = int(oMat.albedoAndType.w + 0.5);
+            vec3 albedo, F0;
+            float rough;
+            getOpaqueSurface(oMat, oType, hit.hitPos, albedo, rough, F0);
+            vec3 oN = (dot(rayDir, hit.outwardNormal) < 0.0) ? hit.outwardNormal : -hit.outwardNormal;
+            accum += throughput * shadeOpaque(hit.hitPos, oN, -rayDir, oType, albedo, rough, F0, true, seed);
+            break;
+        }
+        if (dot(rayDir, hit.outwardNormal) < 0.0) break;
+
+        vec3 N = -hit.outwardNormal; // facing the ray, pointing into the stone
+        float cosThetaI = clamp(dot(-rayDir, N), 0.0, 1.0);
+        float F = fresnelDielectric(cosThetaI, nGem, 1.0);
+        vec3 refr = refract(rayDir, N, nGem);
+
+        if (F < 0.9999 && dot(refr, refr) > 1e-6) {
+            vec3 exitWeight = throughput * (1.0 - F);
+            if (maxComponent(exitWeight) > 0.006) {
+                accum += followDominantPath(hit.hitPos - N * 0.0006, normalize(refr), lambdaNm,
+                                            exitWeight, true, 5, seed);
+            }
+            throughput *= F;
+            if (maxComponent(throughput) < 0.014) break;
+        }
+
+        rayDir = normalize(reflect(rayDir, N));
+        rayOrigin = hit.hitPos + N * 0.0006;
+    }
+    return accum;
+}
+
+// Light arriving along a reflected ray travelling through air (off a gem facet, the table or
+// the gold). A gem met on the way is split into its facet reflection and its interior, both
+// achromatic.
+vec3 traceReflectionRay(vec3 rayOrigin, vec3 rayDir, vec3 weight, bool specularChain, inout uint seed) {
+    traceScene(rayOrigin, rayDir, 0.0005, 60.0);
+    if (payload.hitT < 0.0) {
+        return weight * evalStudioEnvironment(rayDir, scene, specularChain);
+    }
+
+    HitPayload hit = payload;
+    MeshInfo info = meshInfos[hit.instIdx];
+    Material mat = materials[info.materialId];
+    int matType = int(mat.albedoAndType.w + 0.5);
+    vec3 N = (dot(rayDir, hit.outwardNormal) < 0.0) ? hit.outwardNormal : -hit.outwardNormal;
+    vec3 accum = vec3(0.0);
+
+    if (matType == 2) {
+        float nGem = mat.absorptionAndIor.w;
+        float cosThetaI = clamp(dot(-rayDir, N), 0.0, 1.0);
+        float F = fresnelDielectric(cosThetaI, 1.0, nGem);
+
+        vec3 reflWeight = weight * F;
+        if (maxComponent(reflWeight) > 0.004) {
+            accum += followDominantPath(hit.hitPos + N * 0.0006, normalize(reflect(rayDir, N)), -1.0,
+                                        reflWeight, true, 3, seed);
+        }
+        vec3 refr = refract(rayDir, N, 1.0 / nGem);
+        if (dot(refr, refr) > 1e-6) {
+            accum += traceGemInterior(hit.hitPos - N * 0.0006, normalize(refr), -1.0,
+                                      weight * (1.0 - F), info.materialId, seed);
+        }
+    } else {
+        vec3 albedo, F0;
+        float rough;
+        getOpaqueSurface(mat, matType, hit.hitPos, albedo, rough, F0);
+        accum += weight * shadeOpaque(hit.hitPos, N, -rayDir, matType, albedo, rough, F0, true, seed);
+
+        vec3 reflWeight = weight * fresnelSchlick(max(dot(-rayDir, N), 0.0), F0);
+        if (maxComponent(reflWeight) > 0.012) {
+            accum += followDominantPath(hit.hitPos + N * 0.001, normalize(reflect(rayDir, N)), -1.0,
+                                        reflWeight, false, 3, seed);
+        }
+    }
+    return accum;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
+    uvec2 dim = gl_LaunchSizeEXT.xy;
+
+    uint frame = uint(scene.dofParams.w);
+    gPixelKey = pcgHash(uint(pixel.x) + uint(pixel.y) * 16384u);
+    uint seed = pcgHash(gPixelKey + pcgHash(frame * 747796405u + 17u));
+
+    vec3 totalColor = vec3(0.0);
+    vec3 currWorldPos = vec3(0.0);
+    vec3 prevWorldPos = vec3(0.0);
+    float dynamicMask = 0.0;
+
+    vec3 camRight = scene.invView[0].xyz;
+    vec3 camUp = scene.invView[1].xyz;
+    vec3 camOrigin = scene.cameraPosAndFov.xyz;
+    float focusDist = scene.dofParams.x;
+    float aperture = scene.dofParams.y;
+
+    // Per-frame offset of the wavelength strata. Its per-pixel phase comes from interleaved
+    // gradient noise, which is close to uniformly distributed over every 3x3 block of pixels,
+    // so neighbouring pixels sample complementary wavelengths.
+    float ign = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+    float lambdaOffset = float(uint(ign * 4294967040.0) + frame * 0x9E3779B9u) * (1.0 / 4294967296.0);
+    lambdaOffset = min(lambdaOffset, 0.99999994);
+
+    for (int s = 0; s < SPP; ++s) {
+        uint sampleIndex = frame * uint(SPP) + uint(s);
+
+        // Sub-pixel jitter (the temporal pass integrates it into antialiasing)
+        vec2 jitter = vec2(weyl(0u, sampleIndex), weyl(1u, sampleIndex));
+        vec2 uv = (vec2(pixel) + jitter) / vec2(dim);
+        vec2 ndc = uv * 2.0 - 1.0;
+
+        vec4 targetView = scene.invProj * vec4(ndc, 1.0, 1.0);
+        vec3 dirView = normalize(targetView.xyz / targetView.w);
+        vec3 rayDir = normalize((scene.invView * vec4(dirView, 0.0)).xyz);
+        vec3 rayOrigin = camOrigin;
+
+        // Thin-lens depth of field
+        if (aperture > 0.0001) {
+            vec2 uLens = vec2(weyl(2u, sampleIndex), weyl(3u, sampleIndex));
+            float rLens = sqrt(uLens.x) * aperture;
+            float phiLens = TWO_PI * uLens.y;
+            vec3 lensOffset = (camRight * cos(phiLens) + camUp * sin(phiLens)) * rLens;
+            vec3 focusPoint = camOrigin + rayDir * (focusDist / max(-dirView.z, 0.1));
+            rayOrigin = camOrigin + lensOffset;
+            rayDir = normalize(focusPoint - rayOrigin);
+        }
+
+        traceScene(rayOrigin, rayDir, 0.001, 100.0);
+
+        if (payload.hitT < 0.0) {
+            totalColor += evalStudioEnvironment(rayDir, scene, false);
+            if (s == 0) {
+                currWorldPos = rayOrigin + rayDir * 50.0;
+                prevWorldPos = currWorldPos;
+                dynamicMask = 0.0;
+            }
+            continue;
+        }
+
+        HitPayload hit = payload;
+        MeshInfo info = meshInfos[hit.instIdx];
+        Material mat = materials[info.materialId];
+        int matType = int(mat.albedoAndType.w + 0.5);
+
+        if (s == 0) {
+            // Where this surface point is now and was in the previous frame
+            currWorldPos = hit.hitPos;
+            prevWorldPos = (scene.prevFromCurr[hit.instIdx] * vec4(hit.hitPos, 1.0)).xyz;
+            dynamicMask = ((info.flags & 1u) != 0u) ? 1.0 : 0.0;
+        }
+
+        vec3 N = (dot(rayDir, hit.outwardNormal) < 0.0) ? hit.outwardNormal : -hit.outwardNormal;
+
+        if (matType == 2) {
+            float cosThetaI = clamp(dot(-rayDir, N), 0.0, 1.0);
+
+            // Facet reflection, weighted by the mean Fresnel reflectance
+            float Fmean = fresnelDielectric(cosThetaI, 1.0, mat.absorptionAndIor.w);
+            totalColor += traceReflectionRay(hit.hitPos + N * 0.0006, normalize(reflect(rayDir, N)),
+                                             vec3(Fmean), true, seed);
+
+            // Refraction: split the camera ray into wavelength bands, each refracted by its own
+            // index of refraction. This is what separates white light into fire.
+            // The band colours are normalised to add up to exactly white, so wherever the bands
+            // end up seeing the same thing the result has no colour noise at all; colour only
+            // appears where dispersion really sends them different ways.
+            const int kStrata = GEM_BANDS * SPP;
+            float bandLambda[GEM_BANDS];
+            vec3 bandColor[GEM_BANDS];
+            vec3 colorSum = vec3(0.0);
+            for (int k = 0; k < GEM_BANDS; ++k) {
+                float strat = (float(k * SPP + s) + lambdaOffset) / float(kStrata);
+                bandLambda[k] = LAMBDA_MIN + strat * LAMBDA_RANGE;
+                bandColor[k] = wavelengthToRGB(bandLambda[k]);
+                colorSum += bandColor[k];
+            }
+            vec3 colorNorm = 1.0 / max(colorSum, vec3(0.05));
+
+            for (int k = 0; k < GEM_BANDS; ++k) {
+                float lam = bandLambda[k];
+                float nLam = evalCauchyIOR(mat.absorptionAndIor.w, mat.altAbsorpAndDisp.w, lam);
+                vec3 refrDir = refract(rayDir, N, 1.0 / nLam);
+                if (dot(refrDir, refrDir) < 1e-6) continue;
+
+                float Fk = fresnelDielectric(cosThetaI, 1.0, nLam);
+                vec3 weight = bandColor[k] * colorNorm * (1.0 - Fk);
+                totalColor += traceGemInterior(hit.hitPos - N * 0.0006, normalize(refrDir), lam,
+                                               weight, info.materialId, seed);
+            }
+        } else {
+            vec3 albedo, F0;
+            float rough;
+            getOpaqueSurface(mat, matType, hit.hitPos, albedo, rough, F0);
+
+            totalColor += shadeOpaque(hit.hitPos, N, -rayDir, matType, albedo, rough, F0, false, seed);
+
+            // Glossy reflection: mirrors the gems (and their fire) in the polished table and gold
+            vec3 H = sampleGGXHalfVector(rand2(seed), N, rough);
+            vec3 reflDir = reflect(rayDir, H);
+            if (dot(reflDir, N) > 0.001) {
+                vec3 F = fresnelSchlick(max(dot(-rayDir, H), 0.0), F0);
+                totalColor += traceReflectionRay(hit.hitPos + N * 0.001, normalize(reflDir), F, false, seed);
+            }
+        }
+    }
+
+    vec3 avgColor = totalColor * (1.0 / float(SPP));
+    if (any(isnan(avgColor)) || any(isinf(avgColor))) {
+        avgColor = vec3(0.0);
+    }
+    avgColor = clamp(avgColor, vec3(0.0), vec3(48.0));
+
+    imageStore(rawHdrImg, pixel, vec4(avgColor, 1.0));
+
+    // Screen-space motion of the first sample's surface point. Both ends are projected through
+    // the pinhole camera, so the sub-pixel jitter and the lens offset cancel out and the
+    // temporal pass can apply the motion to the pixel centre.
+    vec4 currClip = scene.viewProj * vec4(currWorldPos, 1.0);
+    vec4 prevClip = scene.prevViewProj * vec4(prevWorldPos, 1.0);
+    vec2 motion = vec2(0.0);
+    float valid = 0.0;
+    if (currClip.w > 1e-3 && prevClip.w > 1e-3) {
+        motion = (prevClip.xy / prevClip.w - currClip.xy / currClip.w) * 0.5;
+        valid = 1.0;
+    }
+    imageStore(gbufMetaImg, pixel, vec4(motion, valid, dynamicMask));
+}

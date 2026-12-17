@@ -1,0 +1,84 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#include "common.glsl"
+
+layout(set = 0, binding = 0) uniform SceneBlock {
+    SceneData scene;
+};
+layout(set = 0, binding = 1, rgba16f) readonly uniform image2D rawHdrImg;
+layout(set = 0, binding = 2, rgba32f) readonly uniform image2D gbufMetaImg;
+layout(set = 0, binding = 3) uniform sampler2D prevHistoryTex;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D currHistoryImg;
+
+// Reversible luminance compression so that HDR glints do not dominate the statistics
+vec3 compressHDR(vec3 c) {
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return c / (1.0 + l);
+}
+
+vec3 decompressHDR(vec3 c) {
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return c / max(1.0 - l, 0.02);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dim = ivec2(scene.counts.zw);
+    if (coord.x >= dim.x || coord.y >= dim.y) return;
+
+    vec3 curr = imageLoad(rawHdrImg, coord).rgb;
+    uint frame = uint(scene.dofParams.w);
+
+    // The path tracer stored how far this pixel's surface point moved on screen since last frame
+    vec4 meta = imageLoad(gbufMetaImg, coord);
+    bool isGem = meta.w > 0.5;
+
+    vec2 prevUV = (vec2(coord) + 0.5) / vec2(dim) + meta.xy;
+    if (meta.z < 0.5 ||
+        any(lessThanEqual(prevUV, vec2(0.001))) || any(greaterThanEqual(prevUV, vec2(0.999)))) {
+        frame = 0u; // no usable history: take the new sample as it is
+    }
+
+    // Neighbourhood statistics of the new frame bound what the history is allowed to be
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 neighbourMax = vec3(0.0);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 nc = clamp(coord + ivec2(dx, dy), ivec2(0), dim - ivec2(1));
+            vec3 s = compressHDR(imageLoad(rawHdrImg, nc).rgb);
+            m1 += s;
+            m2 += s * s;
+            if (dx != 0 || dy != 0) neighbourMax = max(neighbourMax, s);
+        }
+    }
+    vec3 mean = m1 * (1.0 / 9.0);
+    vec3 sigma = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec3(0.0)));
+
+    // Firefly filter: a sample far brighter than every one of its neighbours is a lone
+    // low-probability path, not a sparkle (real glints span more than one pixel).
+    vec3 currComp = min(compressHDR(curr), neighbourMax * 1.15 + 0.02);
+
+    // What a gem shows changes with every degree it turns, so its history is held on a
+    // shorter leash than the static table's.
+    float gamma = isGem ? 1.6 : 2.2;
+    vec3 cMin = mean - gamma * sigma;
+    vec3 cMax = mean + gamma * sigma;
+
+    // Catmull-Rom rather than bilinear: bilinear reprojection blurs the history a little every
+    // frame, which adds up under a camera that never stops moving.
+    vec3 prevRaw = sampleCatmullRom(prevHistoryTex, prevUV, vec2(dim));
+    vec3 prevComp = clamp(compressHDR(prevRaw), cMin, cMax);
+
+    float alpha = isGem ? 0.12 : 0.08;
+    alpha = max(alpha, 1.0 / float(frame + 1u)); // converge quickly at start-up
+    vec3 blended = decompressHDR(mix(prevComp, currComp, alpha));
+
+    if (any(isnan(blended)) || any(isinf(blended))) {
+        blended = curr;
+    }
+
+    imageStore(currHistoryImg, coord, vec4(blended, 1.0));
+}

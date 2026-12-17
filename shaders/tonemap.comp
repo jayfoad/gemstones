@@ -1,0 +1,91 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#include "common.glsl"
+
+// Runs at window resolution. width/height are the output size; the HDR input may be smaller
+// (the scene is ray traced at a reduced internal resolution on large windows).
+layout(push_constant) uniform TonemapPC {
+    int width;
+    int height;
+    float exposure;
+    float bloomStrength;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D hdrTex;
+layout(set = 0, binding = 1) uniform sampler2D bloomTex;
+layout(set = 0, binding = 2) uniform sampler2D glareTex;
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D outImg;
+
+// Narkowicz / Fitted ACES Filmic Tone Mapping Curve (preserves deep saturation & jewel fire)
+vec3 acesFilmic(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+vec3 linearToSrgb(vec3 c) {
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, greaterThan(c, vec3(0.0031308)));
+}
+
+// Interleaved Gradient Noise for band-free 8-bit dark-field shadows
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= pc.width || coord.y >= pc.height) return;
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(pc.width, pc.height);
+
+    // When upscaling, reconstruct with a bicubic filter before tone mapping (sharper than
+    // stretching the finished 8-bit image), limited to the range of the nearest texels so
+    // that the filter's negative lobes cannot ring around HDR glints.
+    vec3 hdr;
+    ivec2 srcSize = textureSize(hdrTex, 0);
+    if (srcSize.x != pc.width || srcSize.y != pc.height) {
+        vec2 srcPos = uv * vec2(srcSize) - 0.5;
+        ivec2 base = ivec2(floor(srcPos));
+        vec3 lo = vec3(1e9);
+        vec3 hi = vec3(0.0);
+        for (int dy = 0; dy <= 1; ++dy) {
+            for (int dx = 0; dx <= 1; ++dx) {
+                vec3 t = texelFetch(hdrTex, clamp(base + ivec2(dx, dy), ivec2(0), srcSize - 1), 0).rgb;
+                lo = min(lo, t);
+                hi = max(hi, t);
+            }
+        }
+        hdr = clamp(sampleCatmullRom(hdrTex, uv, vec2(srcSize)), lo, hi);
+    } else {
+        hdr = texelFetch(hdrTex, coord, 0).rgb;
+    }
+    vec3 bloom = texture(bloomTex, uv).rgb;
+    vec3 glare = texture(glareTex, uv).rgb;
+
+    vec3 color = hdr + bloom * pc.bloomStrength + glare * 0.22;
+    color *= pc.exposure;
+
+    // Subtle luxury studio radial vignette
+    vec2 centered = (uv - 0.5) * vec2(float(pc.width) / float(pc.height), 1.0);
+    float vig = 1.0 - 0.22 * dot(centered, centered);
+    color *= clamp(vig, 0.65, 1.0);
+
+    vec3 mapped = acesFilmic(color);
+    // Gentle micro-vibrance boost for spectral dispersion brilliance
+    float luma = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
+    mapped = clamp(mix(vec3(luma), mapped, 1.08), 0.0, 1.0);
+
+    vec3 srgb = linearToSrgb(mapped);
+    // Triangular-PDF dithering (avoids 8-bit banding in the dark backdrop)
+    float dither = (ign(vec2(coord)) + ign(vec2(coord) + vec2(5.5, 3.3)) - 1.0) * (0.75 / 255.0);
+    srgb = clamp(srgb + dither, 0.0, 1.0);
+
+    imageStore(outImg, coord, vec4(srgb, 1.0));
+}

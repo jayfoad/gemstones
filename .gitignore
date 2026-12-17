@@ -1,0 +1,4 @@
+/build/
+
+# Machine-local Claude Code settings
+/.claude/
