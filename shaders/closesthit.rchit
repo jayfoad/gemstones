@@ -4,15 +4,6 @@
 
 #include "common.glsl"
 
-struct HitPayload {
-    vec3 hitPos;
-    float hitT;
-    vec3 outwardNormal;
-    uint instIdx;
-    vec3 localDir;
-    uint flags;
-};
-
 layout(location = 0) rayPayloadInEXT HitPayload payload;
 hitAttributeEXT vec2 attribs;
 
@@ -55,5 +46,5 @@ void main() {
     payload.outwardNormal = normalize(transpose(w2o3) * objNormal);
     payload.instIdx = instIdx;
     payload.localDir = normalize(w2o3 * gl_WorldRayDirectionEXT);
-    payload.flags = info.flags;
+    payload.flags = info.flags | (info.materialId << 8);
 }

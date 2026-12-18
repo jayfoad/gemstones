@@ -11,6 +11,21 @@ namespace Geometry {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+struct Circle {
+    glm::dvec2 centre;
+    double radius;
+};
+
+// The circle that touches circle `s` at the point s.centre + s.radius * e and touches circle
+// `k` as well: either with both outside it, or with both inside
+Circle circleTouching(const Circle& s, glm::dvec2 e, const Circle& k, bool outside) {
+    const glm::dvec2 q = s.centre + s.radius * e;
+    const glm::dvec2 w = q - k.centre;
+    const double sign = outside ? 1.0 : -1.0;
+    const double radius = sign * (k.radius * k.radius - glm::dot(w, w)) / (2.0 * (glm::dot(e, w) - k.radius));
+    return {q + sign * radius * e, radius};
+}
 constexpr double kEps = 1e-7;
 
 struct HalfSpace {
@@ -237,50 +252,77 @@ private:
     std::vector<ConvexFace> faces_;
 };
 
-void finalizeBounds(MeshData& mesh) {
+// Bounds of an analytic mesh: the union of its primitives' boxes
+void finalizeAnalyticBounds(MeshData& mesh) {
     glm::vec3 bmin(1e9f), bmax(-1e9f);
-    float maxR = 0.0f;
-    for (const auto& v : mesh.vertices) {
-        glm::vec3 p(v.pos);
-        bmin = glm::min(bmin, p);
-        bmax = glm::max(bmax, p);
-        maxR = std::max(maxR, glm::length(p));
+    for (const auto& prim : mesh.prims) {
+        bmin = glm::min(bmin, glm::vec3(prim.boxMin));
+        bmax = glm::max(bmax, glm::vec3(prim.boxMax));
     }
     mesh.boundsMin = bmin;
     mesh.boundsMax = bmax;
-    mesh.boundingRadius = maxR;
+    mesh.boundingRadius = glm::length(glm::max(glm::abs(bmin), glm::abs(bmax)));
 }
 
-void pushFlatTri(MeshData& m, const glm::vec3& a, const glm::vec3& b, const glm::vec3& c) {
-    glm::vec3 n = glm::normalize(glm::cross(b - a, c - a));
-    uint32_t idx = static_cast<uint32_t>(m.vertices.size());
-    m.vertices.push_back({glm::vec4(a, 0.0f), glm::vec4(n, 0.0f)});
-    m.vertices.push_back({glm::vec4(b, 0.0f), glm::vec4(n, 0.0f)});
-    m.vertices.push_back({glm::vec4(c, 0.0f), glm::vec4(n, 0.0f)});
-    m.indices.push_back(idx);
-    m.indices.push_back(idx + 1);
-    m.indices.push_back(idx + 2);
+// Margin by which every box is grown, so that rounding can never leave the surface outside it
+constexpr float kBoxPad = 1e-4f;
+
+// Adds a solid of revolution about the y axis, whose section lies within [rMin, rMax] x
+// [yMin, yMax], as `sectors` copies of `proto`, each boxing one slice of the full turn. Thin
+// rings are cut into many slices: one box around a whole ring would be entered by every ray
+// that reaches the table inside it. `sectors` is 1 or a multiple of 4, so that no slice
+// straddles an axis and a slice's extremes are at its corners.
+void pushRevolved(MeshData& m, AnalyticPrim proto, float rMin, float rMax, float yMin, float yMax,
+                  int sectors) {
+    for (int i = 0; i < sectors; ++i) {
+        glm::vec2 lo(-rMax), hi(rMax);
+        if (sectors > 1) {
+            lo = glm::vec2(1e9f);
+            hi = glm::vec2(-1e9f);
+            for (int end = 0; end < 2; ++end) {
+                const double a = (i + end) * (2.0 * kPi / sectors);
+                for (float r : {rMin, rMax}) {
+                    const glm::vec2 p(static_cast<float>(r * std::cos(a)),
+                                      static_cast<float>(r * std::sin(a)));
+                    lo = glm::min(lo, p);
+                    hi = glm::max(hi, p);
+                }
+            }
+        }
+        proto.boxMin = glm::vec4(lo.x - kBoxPad, yMin - kBoxPad, lo.y - kBoxPad, 0.0f);
+        proto.boxMax = glm::vec4(hi.x + kBoxPad, yMax + kBoxPad, hi.y + kBoxPad, 0.0f);
+        m.prims.push_back(proto);
+    }
 }
 
-void pushQuadSmooth(MeshData& m,
-                    const glm::vec3& p0, const glm::vec3& n0,
-                    const glm::vec3& p1, const glm::vec3& n1,
-                    const glm::vec3& p2, const glm::vec3& n2,
-                    const glm::vec3& p3, const glm::vec3& n3) {
-    uint32_t idx = static_cast<uint32_t>(m.vertices.size());
-    m.vertices.push_back({glm::vec4(p0, 0.0f), glm::vec4(glm::normalize(n0), 0.0f)});
-    m.vertices.push_back({glm::vec4(p1, 0.0f), glm::vec4(glm::normalize(n1), 0.0f)});
-    m.vertices.push_back({glm::vec4(p2, 0.0f), glm::vec4(glm::normalize(n2), 0.0f)});
-    m.vertices.push_back({glm::vec4(p3, 0.0f), glm::vec4(glm::normalize(n3), 0.0f)});
-    m.indices.push_back(idx);
-    m.indices.push_back(idx + 1);
-    m.indices.push_back(idx + 2);
-    m.indices.push_back(idx);
-    m.indices.push_back(idx + 2);
-    m.indices.push_back(idx + 3);
+// Number of slices that makes them about one and a half times as long as the ring is wide
+int ringSectors(float rMin, float rMax) {
+    const double slices = kPi * (rMin + rMax) / (1.5 * (rMax - rMin));
+    return 4 * std::max(1, static_cast<int>(std::ceil(slices / 4.0)));
+}
+
+// A surface of revolution about the y axis whose profile is the given chain of straight lines
+// in the (radius, height) half-plane, with the outside on the right when walking along it (so
+// a closed section is listed anticlockwise, with its first point repeated at the end). Each
+// line sweeps out an exact flat annulus, cylinder or cone.
+void pushRevolvedProfile(MeshData& m, const std::vector<glm::vec2>& profile, int sectors) {
+    if (profile.size() > 8) throw std::runtime_error("Revolved profile has more than 8 points.");
+    AnalyticPrim prim{};
+    prim.type = kPrimRevolved;
+    prim.profilePoints = static_cast<uint32_t>(profile.size());
+    glm::vec2 lo(1e9f), hi(-1e9f);
+    for (size_t i = 0; i < profile.size(); ++i) {
+        const int component = static_cast<int>(i % 2) * 2;
+        prim.data[i / 2][component + 0] = profile[i].x;
+        prim.data[i / 2][component + 1] = profile[i].y;
+        lo = glm::min(lo, profile[i]);
+        hi = glm::max(hi, profile[i]);
+    }
+    pushRevolved(m, prim, lo.x, hi.x, lo.y, hi.y, sectors);
 }
 
 } // namespace
+
 
 // 1. Tolkowsky 57-Facet Round Brilliant Diamond Cut
 MeshData createRoundBrilliant() {
@@ -701,182 +743,242 @@ MeshData createRadiantCut() {
     return poly.buildMesh(1.0, true);
 }
 
-// Bevelled circular showcase table (top surface at y = 0.0)
-MeshData createTable(float radius, float thickness, int segments) {
-    MeshData m;
+// Bevelled circular showcase table (top surface at y = 0.0): a disc with its top edge cut
+// away at 45 degrees. Nearly every ray in the scene ends on its flat top, so that part is
+// left to the hardware as triangles, which describe a plane exactly: a regular polygon just
+// inside the edge, and its mirror image for the underside. Everything round is in the rim,
+// which starts a little inside the polygon so that the two overlap, in the same plane.
+void createTable(float radius, float thickness, MeshData& slab, MeshData& rim) {
     const float bevel = 0.06f;
-    const float rTop = radius - bevel;
+    const float topRadius = radius - bevel;
+    const int sides = 48;
+    const float polygonRadius = topRadius - 0.005f;
+    const float seamRadius =
+        polygonRadius * static_cast<float>(std::cos(kPi / sides)) - 0.01f;
 
-    // Top flat disc (y = 0)
-    uint32_t centerIdx = static_cast<uint32_t>(m.vertices.size());
-    m.vertices.push_back({glm::vec4(0.0f, 0.0f, 0.0f, 0.5f), glm::vec4(0.0f, 1.0f, 0.0f, 0.5f)});
-    for (int i = 0; i <= segments; ++i) {
-        float a = static_cast<float>(i) * (2.0f * glm::pi<float>() / static_cast<float>(segments));
-        float ca = std::cos(a), sa = std::sin(a);
-        m.vertices.push_back({glm::vec4(rTop * ca, 0.0f, rTop * sa, 0.5f + 0.5f * ca),
-                              glm::vec4(0.0f, 1.0f, 0.0f, 0.5f + 0.5f * sa)});
+    slab = MeshData{};
+    for (int face = 0; face < 2; ++face) {
+        const float y = (face == 0) ? 0.0f : -thickness;
+        const glm::vec4 normal(0.0f, (face == 0) ? 1.0f : -1.0f, 0.0f, 0.0f);
+        const uint32_t centre = static_cast<uint32_t>(slab.vertices.size());
+        slab.vertices.push_back({glm::vec4(0.0f, y, 0.0f, 0.0f), normal});
+        for (int i = 0; i < sides; ++i) {
+            const double a = i * (2.0 * kPi / sides);
+            slab.vertices.push_back({glm::vec4(polygonRadius * std::cos(a), y,
+                                               polygonRadius * std::sin(a), 0.0f), normal});
+        }
+        for (int i = 0; i < sides; ++i) {
+            const uint32_t a = centre + 1 + i;
+            const uint32_t b = centre + 1 + (i + 1) % sides;
+            // Anticlockwise seen from outside the table, like the gems' facets
+            slab.indices.insert(slab.indices.end(),
+                                {centre, (face == 0) ? b : a, (face == 0) ? a : b});
+        }
     }
-    for (int i = 0; i < segments; ++i) {
-        m.indices.push_back(centerIdx);
-        m.indices.push_back(centerIdx + 1 + i + 1);
-        m.indices.push_back(centerIdx + 1 + i);
-    }
+    slab.boundsMin = glm::vec3(-polygonRadius, -thickness, -polygonRadius);
+    slab.boundsMax = glm::vec3(polygonRadius, 0.0f, polygonRadius);
+    slab.boundingRadius = glm::length(slab.boundsMin);
 
-    // Bevel rim + outer cylinder + bottom cap
-    for (int i = 0; i < segments; ++i) {
-        float a0 = static_cast<float>(i) * (2.0f * glm::pi<float>() / static_cast<float>(segments));
-        float a1 = static_cast<float>(i + 1) * (2.0f * glm::pi<float>() / static_cast<float>(segments));
-        float c0 = std::cos(a0), s0 = std::sin(a0);
-        float c1 = std::cos(a1), s1 = std::sin(a1);
-
-        glm::vec3 t0(rTop * c0, 0.0f, rTop * s0);
-        glm::vec3 t1(rTop * c1, 0.0f, rTop * s1);
-        glm::vec3 b0(radius * c0, -bevel, radius * s0);
-        glm::vec3 b1(radius * c1, -bevel, radius * s1);
-        glm::vec3 d0(radius * c0, -thickness, radius * s0);
-        glm::vec3 d1(radius * c1, -thickness, radius * s1);
-
-        glm::vec3 bn0 = glm::normalize(glm::vec3(c0, 1.0f, s0));
-        glm::vec3 bn1 = glm::normalize(glm::vec3(c1, 1.0f, s1));
-        pushQuadSmooth(m, t0, bn0, t1, bn1, b1, bn1, b0, bn0);
-
-        glm::vec3 sn0(c0, 0.0f, s0);
-        glm::vec3 sn1(c1, 0.0f, s1);
-        pushQuadSmooth(m, b0, sn0, b1, sn1, d1, sn1, d0, sn0);
-
-        pushFlatTri(m, glm::vec3(0.0f, -thickness, 0.0f), d0, d1);
-    }
-
-    finalizeBounds(m);
-    return m;
+    rim = MeshData{};
+    pushRevolvedProfile(rim, {
+        {seamRadius, -thickness},
+        {radius, -thickness},
+        {radius, -bevel},
+        {topRadius, 0.0f},
+        {seamRadius, 0.0f},
+    }, ringSectors(seamRadius, radius));
+    finalizeAnalyticBounds(rim);
 }
 
 // Chamfered brushed-gold inlay ring sitting cleanly on y = 0..height
-MeshData createChamferedRing(float innerR, float outerR, float height, int segments) {
+MeshData createChamferedRing(float innerR, float outerR, float height) {
     MeshData m;
     const float ch = std::min(height * 0.35f, (outerR - innerR) * 0.25f);
-
-    // 2D cross-section profile (r, y) in CCW order
-    const std::vector<glm::vec2> profile = {
+    pushRevolvedProfile(m, {
         {innerR, 0.0f},
         {outerR, 0.0f},
         {outerR, height - ch},
         {outerR - ch, height},
         {innerR + ch, height},
         {innerR, height - ch},
-    };
-    const size_t P = profile.size();
-
-    for (int i = 0; i < segments; ++i) {
-        float a0 = static_cast<float>(i) * (2.0f * glm::pi<float>() / static_cast<float>(segments));
-        float a1 = static_cast<float>(i + 1) * (2.0f * glm::pi<float>() / static_cast<float>(segments));
-        float c0 = std::cos(a0), s0 = std::sin(a0);
-        float c1 = std::cos(a1), s1 = std::sin(a1);
-
-        for (size_t j = 0; j < P; ++j) {
-            const glm::vec2& pA = profile[j];
-            const glm::vec2& pB = profile[(j + 1) % P];
-            glm::vec2 edge = pB - pA;
-            // Outward 2D normal (dr, dy) for CCW profile: (edge.y, -edge.x)
-            glm::vec2 n2 = glm::normalize(glm::vec2(edge.y, -edge.x));
-
-            glm::vec3 v0(pA.x * c0, pA.y, pA.x * s0);
-            glm::vec3 v1(pA.x * c1, pA.y, pA.x * s1);
-            glm::vec3 v2(pB.x * c1, pB.y, pB.x * s1);
-            glm::vec3 v3(pB.x * c0, pB.y, pB.x * s0);
-
-            glm::vec3 n0(n2.x * c0, n2.y, n2.x * s0);
-            glm::vec3 n1(n2.x * c1, n2.y, n2.x * s1);
-            // Reverse quad order so cross product points outward along (n0, n1)
-            pushQuadSmooth(m, v0, n0, v3, n0, v2, n1, v1, n1);
-        }
-    }
-
-    finalizeBounds(m);
+        {innerR, 0.0f},
+    }, ringSectors(innerR, outerR));
+    finalizeAnalyticBounds(m);
     return m;
 }
 
-// Sculpted central gold crown halo pedestal (elevated bevelled torus ring + 4 sleek arched legs)
-MeshData createCrownPedestal(float ringR, float ringThickness, int segments) {
+// Sculpted central gold crown halo pedestal: a raised ring of elliptical section on four legs
+MeshData createCrownPedestal(float ringR, float ringThickness) {
     MeshData m;
     const float ringY = 0.24f;
-    const int tubeSegs = 20;
+    const float ringHalfHeight = 0.72f * ringThickness;
 
-    // Smooth elevated gold halo ring
-    for (int i = 0; i < segments; ++i) {
-        float a0 = static_cast<float>(i) * (2.0f * glm::pi<float>() / static_cast<float>(segments));
-        float a1 = static_cast<float>(i + 1) * (2.0f * glm::pi<float>() / static_cast<float>(segments));
-        float c0 = std::cos(a0), s0 = std::sin(a0);
-        float c1 = std::cos(a1), s1 = std::sin(a1);
-
-        for (int j = 0; j < tubeSegs; ++j) {
-            float b0 = static_cast<float>(j) * (2.0f * glm::pi<float>() / static_cast<float>(tubeSegs));
-            float b1 = static_cast<float>(j + 1) * (2.0f * glm::pi<float>() / static_cast<float>(tubeSegs));
-            float cb0 = std::cos(b0), sb0 = std::sin(b0);
-            float cb1 = std::cos(b1), sb1 = std::sin(b1);
-
-            float r0 = ringR + ringThickness * cb0;
-            float y0 = ringY + ringThickness * 0.72f * sb0;
-            float r1 = ringR + ringThickness * cb1;
-            float y1 = ringY + ringThickness * 0.72f * sb1;
-
-            glm::vec3 p00(r0 * c0, y0, r0 * s0);
-            glm::vec3 p10(r0 * c1, y0, r0 * s1);
-            glm::vec3 p11(r1 * c1, y1, r1 * s1);
-            glm::vec3 p01(r1 * c0, y1, r1 * s0);
-
-            glm::vec3 n00 = glm::normalize(glm::vec3(cb0 * c0, sb0 / 0.72f, cb0 * s0));
-            glm::vec3 n10 = glm::normalize(glm::vec3(cb0 * c1, sb0 / 0.72f, cb0 * s1));
-            glm::vec3 n11 = glm::normalize(glm::vec3(cb1 * c1, sb1 / 0.72f, cb1 * s1));
-            glm::vec3 n01 = glm::normalize(glm::vec3(cb1 * c0, sb1 / 0.72f, cb1 * s0));
-
-            pushQuadSmooth(m, p00, n00, p01, n01, p11, n11, p10, n10);
-        }
+    // The halo: a torus about the y axis, flattened to an elliptical section. (For what goes
+    // in `data`, here and for the legs, see PRIM_RING in shaders/analytic.glsl.)
+    {
+        AnalyticPrim prim{};
+        const float stretch = ringThickness / ringHalfHeight;
+        prim.type = kPrimRing;
+        prim.data[0] = glm::vec4(1.0f, 0.0f, 0.0f, ringY);
+        prim.data[1] = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);
+        prim.data[2] = glm::vec4(-(ringR * ringR + ringThickness * ringThickness), stretch * stretch,
+                                 -stretch * stretch * ringR * ringR,
+                                 ringR * ringR * ringThickness * ringThickness);
+        prim.data[3] = glm::vec4(0.0f, 0.0f, -1.0f, 0.0f);
+        pushRevolved(m, prim, ringR - ringThickness, ringR + ringThickness,
+                     ringY - ringHalfHeight, ringY + ringHalfHeight,
+                     ringSectors(ringR - ringThickness, ringR + ringThickness));
     }
 
-    // 4 delicate curved gold gallery legs connecting the elevated halo ring to the table
-    const int legSteps = 10;
-    const int legRadial = 10;
-    for (int leg = 0; leg < 4; ++leg) {
-        float ang = leg * (0.5f * glm::pi<float>()) + 0.25f * glm::pi<float>();
-        glm::vec3 dir(std::cos(ang), 0.0f, std::sin(ang));
-        glm::vec3 tan(-std::sin(ang), 0.0f, std::cos(ang));
+    // Four legs. Each is a round bar in a vertical plane through the axis: it leaves the table
+    // vertically at the foot, swings inwards in an S, and meets the halo vertically from below,
+    // tapering all the way. Both ends are buried, one in the table and one in the halo.
+    //
+    // A bar that bends and tapers and can still be intersected exactly is a piece of a Dupin
+    // cyclide: the surface swept out by the spheres that touch two circles in a plane, one
+    // inside the other (see shaders/analytic.glsl). A leg is two such pieces, the second
+    // bending the opposite way to the first. They are found from three spheres the leg is to
+    // wrap, in the plane of the leg, with (distance from the axis, y) as coordinates:
+    const double footOffset = 0.16; // how far outside the halo's centreline the foot stands
+    const Circle foot{{ringR + footOffset, 0.0}, 0.036};
+    const Circle top{{ringR, ringY}, 0.022};
+    const Circle join{0.5 * (foot.centre + top.centre), 0.5 * (foot.radius + top.radius)};
 
-        auto legCenter = [&](float t) {
-            // Smooth S-curve from outer foot on y=0 up to ringR at y=ringY
-            float r = glm::mix(ringR + 0.16f, ringR, t * t * (3.0f - 2.0f * t));
-            float y = glm::mix(0.0f, ringY, t);
-            return dir * r + glm::vec3(0.0f, y, 0.0f);
+    // The sphere at the join touches the leg along a circle, seen edge-on in this plane as a
+    // chord with its ends on the two sides of the leg. On each side, the profile of the lower
+    // piece is the circle that touches the join sphere at that end of the chord and touches
+    // the foot sphere too, and the profile of the upper piece the one that touches it there
+    // and the top sphere. Both pieces touch the same sphere along the same circle, so they
+    // meet without a crease. On the side towards the axis the lower profile bulges away from
+    // the leg and the upper one wraps round it; on the far side it is the other way about.
+    struct LegDesign {
+        glm::dvec2 chord[2];         // ends of the chord: towards the axis, away from it
+        Circle lower[2], upper[2];   // profiles of the two pieces on those two sides
+        glm::dvec2 misfit;           // see below
+    };
+    // The chord is fixed by the direction of the leg at the join (at `heading` from the u axis)
+    // and by how far the chord sits ahead of the centre of the sphere (at `lead` from square
+    // to that direction), which is what makes the leg taper.
+    auto design = [&](double heading, double lead) {
+        LegDesign d;
+        const glm::dvec2 along(std::cos(heading), std::sin(heading));
+        const glm::dvec2 inward = (along.y > 0.0) ? glm::dvec2(-along.y, along.x)
+                                                  : glm::dvec2(along.y, -along.x);
+        const glm::dvec2 e[2] = {std::sin(lead) * along + std::cos(lead) * inward,
+                                 std::sin(lead) * along - std::cos(lead) * inward};
+        for (int side = 0; side < 2; ++side) {
+            d.chord[side] = join.centre + join.radius * e[side];
+            d.lower[side] = circleTouching(join, e[side], foot, side == 0);
+            d.upper[side] = circleTouching(join, e[side], top, side == 1);
+        }
+        // Where the foot and top spheres touch the profiles. The leg stands upright on the
+        // table and under the halo if each pair of points is level.
+        auto touch = [](const Circle& sphere, const Circle& profile, bool outside) {
+            const glm::dvec2 towards = glm::normalize(profile.centre - sphere.centre);
+            return sphere.centre + (outside ? sphere.radius : -sphere.radius) * towards;
         };
+        d.misfit = glm::dvec2(touch(foot, d.lower[0], true).y - touch(foot, d.lower[1], false).y,
+                              touch(top, d.upper[0], false).y - touch(top, d.upper[1], true).y);
+        return d;
+    };
 
-        for (int s = 0; s < legSteps; ++s) {
-            float t0 = static_cast<float>(s) / static_cast<float>(legSteps);
-            float t1 = static_cast<float>(s + 1) / static_cast<float>(legSteps);
-            glm::vec3 cA = legCenter(t0);
-            glm::vec3 cB = legCenter(t1);
-            glm::vec3 axis = glm::normalize(cB - cA);
-            glm::vec3 binorm = glm::normalize(glm::cross(axis, tan));
+    // The lead is that of a bar tapering evenly along an S made of two equal arcs. Each arc
+    // turns through twice the angle that the line from foot to top makes with upright, and
+    // that is also where the search for the heading starts.
+    const glm::dvec2 span = top.centre - foot.centre;
+    const double turn = 2.0 * std::atan2(std::abs(span.x), span.y);
+    const double length = span.y * turn / std::sin(turn);
+    const double lead = std::asin((foot.radius - top.radius) / length);
 
-            float rad0 = glm::mix(0.036f, 0.022f, t0);
-            float rad1 = glm::mix(0.036f, 0.022f, t1);
+    // The heading is whatever stands the leg upright on the table: found by the secant method.
+    // (It then stands upright under the halo as well. That holds whatever the lead, as far as
+    // trying it shows; it is checked rather than relied on.)
+    double heading = 2.0 * std::atan2(span.y, span.x) - 0.5 * kPi;
+    double previous = heading + 1e-3;
+    double misfitPrevious = design(previous, lead).misfit.x;
+    for (int iter = 0; iter < 50; ++iter) {
+        const double misfit = design(heading, lead).misfit.x;
+        if (misfit == misfitPrevious) break;
+        const double next = heading - misfit * (heading - previous) / (misfit - misfitPrevious);
+        previous = heading;
+        misfitPrevious = misfit;
+        heading = next;
+        if (std::abs(heading - previous) < 1e-14) break;
+    }
+    const LegDesign shape = design(heading, lead);
+    if (!(glm::length(shape.misfit) < 1e-9)) {
+        throw std::runtime_error("The legs of the pedestal do not stand upright");
+    }
 
-            for (int r = 0; r < legRadial; ++r) {
-                float u0 = static_cast<float>(r) * (2.0f * glm::pi<float>() / static_cast<float>(legRadial));
-                float u1 = static_cast<float>(r + 1) * (2.0f * glm::pi<float>() / static_cast<float>(legRadial));
-                glm::vec3 n0 = std::cos(u0) * binorm + std::sin(u0) * tan;
-                glm::vec3 n1 = std::cos(u1) * binorm + std::sin(u1) * tan;
+    for (int piece = 0; piece < 2; ++piece) {
+        // The cyclide between the outer and the inner of this piece's two profiles
+        const Circle outer = (piece == 0) ? shape.lower[1] : shape.upper[0];
+        const Circle inner = (piece == 0) ? shape.lower[0] : shape.upper[1];
+        const double a = 0.5 * (outer.radius + inner.radius);
+        const double mu = 0.5 * (outer.radius - inner.radius);
+        const double c = 0.5 * glm::length(inner.centre - outer.centre);
+        if (!(c < mu && mu < a)) throw std::runtime_error("The pedestal legs are not ring cyclides");
+        const double b = std::sqrt(a * a - c * c);
+        const glm::dvec2 origin = 0.5 * (outer.centre + inner.centre);
+        const glm::dvec2 ex = (c > 1e-12) ? (inner.centre - outer.centre) / (2.0 * c) : glm::dvec2(1.0, 0.0);
+        const glm::dvec2 ey(-ex.y, ex.x);
 
-                glm::vec3 v0 = cA + n0 * rad0;
-                glm::vec3 v1 = cA + n1 * rad0;
-                glm::vec3 v2 = cB + n1 * rad1;
-                glm::vec3 v3 = cB + n0 * rad1;
+        // The spheres it wraps have their centres on an ellipse about the origin, at
+        // a cos(w) along ex and b sin(w) along ey, and radius mu - c cos(w)
+        auto angleOf = [&](glm::dvec2 centre) {
+            const glm::dvec2 q = centre - origin;
+            return std::atan2(glm::dot(q, ey) / b, glm::dot(q, ex) / a);
+        };
+        const double w0 = angleOf((piece == 0) ? foot.centre : join.centre);
+        double sweep = angleOf((piece == 0) ? join.centre : top.centre) - w0;
+        sweep -= 2.0 * kPi * std::round(sweep / (2.0 * kPi));
 
-                pushQuadSmooth(m, v0, n0, v1, n1, v2, n1, v3, n0);
+        // This piece's side of the join: the plane of the circle the join sphere touches along
+        glm::dvec2 n = shape.chord[1] - shape.chord[0];
+        n = glm::normalize(glm::dvec2(-n.y, n.x));
+        const glm::dvec2 ownEnd = (piece == 0) ? foot.centre : top.centre;
+        if (glm::dot(n, ownEnd - shape.chord[0]) < 0.0) n = -n;
+        const double h = glm::dot(n, shape.chord[0]);
+
+        const int boxesPerPiece = 2;
+        const int samplesPerBox = 16;
+        for (int leg = 0; leg < 4; ++leg) {
+            const double ang = leg * (0.5 * kPi) + 0.25 * kPi;
+            const glm::dvec2 dir(std::cos(ang), std::sin(ang));
+
+            AnalyticPrim prim{};
+            prim.type = kPrimRing;
+            prim.data[0] = glm::vec4(dir.x, dir.y, origin.x, origin.y);
+            prim.data[1] = glm::vec4(ex.x, ex.y, a, c * mu);
+            prim.data[2] = glm::vec4(b * b - mu * mu, 1.0, b * b, 0.0);
+            prim.data[3] = glm::vec4(n.x, n.y, h - glm::dot(n, origin), 0.0);
+
+            // Box the piece in parts: it runs diagonally, so one box around all of it would be
+            // mostly empty. Each part is bounded by the spheres it wraps.
+            for (int box = 0; box < boxesPerPiece; ++box) {
+                glm::vec3 lo(1e9f), hi(-1e9f);
+                for (int i = 0; i <= samplesPerBox; ++i) {
+                    const double w = w0 + sweep * (box + static_cast<double>(i) / samplesPerBox) / boxesPerPiece;
+                    const glm::dvec2 p = origin + a * std::cos(w) * ex + b * std::sin(w) * ey;
+                    const glm::vec3 centre(p.x * dir.x, p.y, p.x * dir.y);
+                    const float radius = static_cast<float>(mu - c * std::cos(w));
+                    lo = glm::min(lo, centre - radius);
+                    hi = glm::max(hi, centre + radius);
+                }
+                // The surface bulges a little between spheres. The leg ends at the tabletop
+                // and at the middle of the halo, which is all the boxes need to say: beyond
+                // them the cyclide carries on round its ring.
+                const float pad = 5e-4f;
+                lo.y = std::max(lo.y, 0.0f);
+                hi.y = std::min(hi.y, ringY);
+                prim.boxMin = glm::vec4(lo - pad, 0.0f);
+                prim.boxMax = glm::vec4(hi + pad, 0.0f);
+                m.prims.push_back(prim);
             }
         }
     }
 
-    finalizeBounds(m);
+    finalizeAnalyticBounds(m);
     return m;
 }
 

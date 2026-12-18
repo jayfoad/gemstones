@@ -1,0 +1,24 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_scalar_block_layout : require
+
+#define ANALYTIC_PRIM_BINDING 9
+#include "common.glsl"
+#include "analytic.glsl"
+
+// Runs when a ray enters the box around a piece of a curved solid, and reports where (if at
+// all) the ray meets the exact surface inside.
+
+layout(set = 0, binding = 4, std430) readonly buffer MeshInfoBuffer {
+    MeshInfo meshInfos[];
+};
+
+void main() {
+    uint first = meshInfos[gl_InstanceCustomIndexEXT].vertexOffset;
+    float t;
+    uint kind;
+    if (intersectAnalytic(first + uint(gl_PrimitiveID), gl_ObjectRayOriginEXT,
+                          gl_ObjectRayDirectionEXT, gl_RayTminEXT, gl_RayTmaxEXT, t, kind)) {
+        reportIntersectionEXT(t, kind);
+    }
+}

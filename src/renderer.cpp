@@ -136,6 +136,8 @@ Renderer::~Renderer() {
     ctx_.destroyBuffer(indexBuffer_);
     ctx_.destroyBuffer(meshInfoBuffer_);
     ctx_.destroyBuffer(materialBuffer_);
+    ctx_.destroyBuffer(analyticPrimBuffer_);
+    ctx_.destroyBuffer(aabbBuffer_);
 
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         if (imageAvailableSems_[i] != VK_NULL_HANDLE)
@@ -298,23 +300,39 @@ void Renderer::createStaticGeometryAndBLAS(const Scene& scene) {
     const auto& instances = scene.instances();
     const auto& materials = scene.materials();
 
+    // Triangle meshes (the gems) share one vertex and one index buffer. The curved solids have
+    // no triangles: their primitives share a buffer of surface parameters for the shaders and
+    // a buffer of boxes for the acceleration structure.
     std::vector<Vertex> allVerts;
     std::vector<uint32_t> allIndices;
+    std::vector<AnalyticPrim> allPrims;
+    std::vector<VkAabbPositionsKHR> allAabbs;
     std::vector<uint32_t> meshVertOffsets(meshes.size());
     std::vector<uint32_t> meshIdxOffsets(meshes.size());
+    std::vector<uint32_t> meshPrimOffsets(meshes.size());
 
     for (size_t i = 0; i < meshes.size(); ++i) {
         meshVertOffsets[i] = static_cast<uint32_t>(allVerts.size());
         meshIdxOffsets[i] = static_cast<uint32_t>(allIndices.size());
+        meshPrimOffsets[i] = static_cast<uint32_t>(allPrims.size());
         allVerts.insert(allVerts.end(), meshes[i].vertices.begin(), meshes[i].vertices.end());
         allIndices.insert(allIndices.end(), meshes[i].indices.begin(), meshes[i].indices.end());
+        for (const AnalyticPrim& prim : meshes[i].prims) {
+            allPrims.push_back(prim);
+            allAabbs.push_back({prim.boxMin.x, prim.boxMin.y, prim.boxMin.z,
+                                prim.boxMax.x, prim.boxMax.y, prim.boxMax.z});
+        }
+    }
+    if (allVerts.empty() || allPrims.empty()) {
+        throw std::runtime_error("The scene needs both triangle meshes and analytic solids.");
     }
 
     std::vector<GpuMeshInfo> meshInfos(instances.size());
     for (size_t i = 0; i < instances.size(); ++i) {
+        const uint32_t mesh = instances[i].meshIndex;
         meshInfos[i] = {
-            meshVertOffsets[instances[i].meshIndex],
-            meshIdxOffsets[instances[i].meshIndex],
+            meshes[mesh].analytic() ? meshPrimOffsets[mesh] : meshVertOffsets[mesh],
+            meshIdxOffsets[mesh],
             instances[i].materialId,
             instances[i].flags,
         };
@@ -335,32 +353,54 @@ void Renderer::createStaticGeometryAndBLAS(const Scene& scene) {
     materialBuffer_ = ctx_.createDeviceBufferWithData(
         materials.data(), materials.size() * sizeof(GpuMaterial),
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    analyticPrimBuffer_ = ctx_.createDeviceBufferWithData(
+        allPrims.data(), allPrims.size() * sizeof(AnalyticPrim),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    aabbBuffer_ = ctx_.createDeviceBufferWithData(
+        allAabbs.data(), allAabbs.size() * sizeof(VkAabbPositionsKHR),
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
 
-    // Build one hardware BLAS per mesh
+    // Build one hardware BLAS per mesh: of triangles, or of boxes for a curved solid
     blasList_.resize(meshes.size());
     const VkDeviceSize scratchAlign =
         std::max<VkDeviceSize>(ctx_.asProps.minAccelerationStructureScratchOffsetAlignment, 256);
 
     for (size_t i = 0; i < meshes.size(); ++i) {
         const auto& m = meshes[i];
-        uint32_t primCount = static_cast<uint32_t>(m.indices.size() / 3);
-
-        VkAccelerationStructureGeometryTrianglesDataKHR triData{};
-        triData.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-        triData.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-        triData.vertexData.deviceAddress =
-            vertexBuffer_.deviceAddress + meshVertOffsets[i] * sizeof(Vertex);
-        triData.vertexStride = sizeof(Vertex);
-        triData.maxVertex = static_cast<uint32_t>(m.vertices.size()) - 1u;
-        triData.indexType = VK_INDEX_TYPE_UINT32;
-        triData.indexData.deviceAddress =
-            indexBuffer_.deviceAddress + meshIdxOffsets[i] * sizeof(uint32_t);
+        uint32_t primCount = 0;
 
         VkAccelerationStructureGeometryKHR geom{};
         geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
-        geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
         geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
-        geom.geometry.triangles = triData;
+        if (m.analytic()) {
+            primCount = static_cast<uint32_t>(m.prims.size());
+
+            VkAccelerationStructureGeometryAabbsDataKHR aabbData{};
+            aabbData.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
+            aabbData.data.deviceAddress =
+                aabbBuffer_.deviceAddress + meshPrimOffsets[i] * sizeof(VkAabbPositionsKHR);
+            aabbData.stride = sizeof(VkAabbPositionsKHR);
+
+            geom.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+            geom.geometry.aabbs = aabbData;
+        } else {
+            primCount = static_cast<uint32_t>(m.indices.size() / 3);
+
+            VkAccelerationStructureGeometryTrianglesDataKHR triData{};
+            triData.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+            triData.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            triData.vertexData.deviceAddress =
+                vertexBuffer_.deviceAddress + meshVertOffsets[i] * sizeof(Vertex);
+            triData.vertexStride = sizeof(Vertex);
+            triData.maxVertex = static_cast<uint32_t>(m.vertices.size()) - 1u;
+            triData.indexType = VK_INDEX_TYPE_UINT32;
+            triData.indexData.deviceAddress =
+                indexBuffer_.deviceAddress + meshIdxOffsets[i] * sizeof(uint32_t);
+
+            geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            geom.geometry.triangles = triData;
+        }
 
         VkAccelerationStructureBuildGeometryInfoKHR buildInfo{};
         buildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
@@ -720,6 +760,7 @@ void Renderer::createPipelines() {
         makeBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT),
         makeBinding(6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT),
         makeBinding(7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT),
+        makeBinding(8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT),
     });
     makeComputePipe("caustic_trace.comp.spv", causticTraceDSL_, 0, causticTracePL_, causticTracePipe_);
 
@@ -748,10 +789,13 @@ void Renderer::createPipelines() {
     });
     makeComputePipe("haze_march.comp.spv", hazeMarchDSL_, 0, hazeMarchPL_, hazeMarchPipe_);
 
-    // 3. Main Hardware Ray Tracing Pipeline (raygen + miss + closesthit)
+    // 3. Main Hardware Ray Tracing Pipeline: raygen, miss, and two kinds of hit. Triangles
+    //    (the gems) are intersected by the hardware and need only a closest-hit shader. The
+    //    curved solids are boxes to the hardware; an intersection shader finds the exact
+    //    surface inside a box, and they have a closest-hit shader of their own.
     const VkShaderStageFlags rtAll =
         VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
-        VK_SHADER_STAGE_MISS_BIT_KHR;
+        VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_INTERSECTION_BIT_KHR;
     rtDSL_ = makeDSL({
         makeBinding(0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, rtAll),
         makeBinding(1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, rtAll),
@@ -762,6 +806,8 @@ void Renderer::createPipelines() {
         makeBinding(6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_RAYGEN_BIT_KHR),
         makeBinding(7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_RAYGEN_BIT_KHR),
         makeBinding(8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_RAYGEN_BIT_KHR),
+        makeBinding(9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR),
     });
 
     VkPipelineLayoutCreateInfo rtPLInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -772,37 +818,46 @@ void Renderer::createPipelines() {
     VkShaderModule rgenMod = ctx_.loadShaderModule(shaderDir + "/raygen.rgen.spv");
     VkShaderModule rmissMod = ctx_.loadShaderModule(shaderDir + "/miss.rmiss.spv");
     VkShaderModule rchitMod = ctx_.loadShaderModule(shaderDir + "/closesthit.rchit.spv");
+    VkShaderModule rchitAnalyticMod =
+        ctx_.loadShaderModule(shaderDir + "/closesthit_analytic.rchit.spv");
+    VkShaderModule rintMod = ctx_.loadShaderModule(shaderDir + "/intersection.rint.spv");
 
-    std::array<VkPipelineShaderStageCreateInfo, 3> stages{};
-    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-                 VK_SHADER_STAGE_RAYGEN_BIT_KHR, rgenMod, "main", nullptr};
-    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-                 VK_SHADER_STAGE_MISS_BIT_KHR, rmissMod, "main", nullptr};
-    stages[2] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-                 VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, rchitMod, "main", nullptr};
+    auto makeStage = [](VkShaderStageFlagBits stage, VkShaderModule mod) {
+        return VkPipelineShaderStageCreateInfo{
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, stage, mod, "main",
+            nullptr};
+    };
+    const std::array<VkPipelineShaderStageCreateInfo, 5> stages{
+        makeStage(VK_SHADER_STAGE_RAYGEN_BIT_KHR, rgenMod),
+        makeStage(VK_SHADER_STAGE_MISS_BIT_KHR, rmissMod),
+        makeStage(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, rchitMod),
+        makeStage(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, rchitAnalyticMod),
+        makeStage(VK_SHADER_STAGE_INTERSECTION_BIT_KHR, rintMod),
+    };
 
-    std::array<VkRayTracingShaderGroupCreateInfoKHR, 3> groups{};
-    // Group 0: Raygen
-    groups[0].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
-    groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-    groups[0].generalShader = 0;
-    groups[0].closestHitShader = VK_SHADER_UNUSED_KHR;
-    groups[0].anyHitShader = VK_SHADER_UNUSED_KHR;
-    groups[0].intersectionShader = VK_SHADER_UNUSED_KHR;
-    // Group 1: Miss
-    groups[1].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
-    groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-    groups[1].generalShader = 1;
-    groups[1].closestHitShader = VK_SHADER_UNUSED_KHR;
-    groups[1].anyHitShader = VK_SHADER_UNUSED_KHR;
-    groups[1].intersectionShader = VK_SHADER_UNUSED_KHR;
-    // Group 2: ClosestHit
-    groups[2].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
-    groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
-    groups[2].generalShader = VK_SHADER_UNUSED_KHR;
-    groups[2].closestHitShader = 2;
-    groups[2].anyHitShader = VK_SHADER_UNUSED_KHR;
-    groups[2].intersectionShader = VK_SHADER_UNUSED_KHR;
+    auto makeGroup = [](VkRayTracingShaderGroupTypeKHR type, uint32_t general, uint32_t closestHit,
+                        uint32_t intersection) {
+        VkRayTracingShaderGroupCreateInfoKHR group{};
+        group.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+        group.type = type;
+        group.generalShader = general;
+        group.closestHitShader = closestHit;
+        group.anyHitShader = VK_SHADER_UNUSED_KHR;
+        group.intersectionShader = intersection;
+        return group;
+    };
+    // The numbers are indices into `stages`. The order of the two hit groups is the order of
+    // their records in the shader binding table: see kSbtHitTriangles and kSbtHitAnalytic.
+    const std::array<VkRayTracingShaderGroupCreateInfoKHR, 4> groups{
+        makeGroup(VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, 0, VK_SHADER_UNUSED_KHR,
+                  VK_SHADER_UNUSED_KHR), // raygen
+        makeGroup(VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, 1, VK_SHADER_UNUSED_KHR,
+                  VK_SHADER_UNUSED_KHR), // miss
+        makeGroup(VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR, VK_SHADER_UNUSED_KHR,
+                  2, VK_SHADER_UNUSED_KHR), // hit on a triangle mesh
+        makeGroup(VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR, VK_SHADER_UNUSED_KHR,
+                  3, 4), // hit on a curved solid
+    };
 
     VkRayTracingPipelineCreateInfoKHR rtPipeInfo{};
     rtPipeInfo.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
@@ -819,6 +874,8 @@ void Renderer::createPipelines() {
     vkDestroyShaderModule(ctx_.device, rgenMod, nullptr);
     vkDestroyShaderModule(ctx_.device, rmissMod, nullptr);
     vkDestroyShaderModule(ctx_.device, rchitMod, nullptr);
+    vkDestroyShaderModule(ctx_.device, rchitAnalyticMod, nullptr);
+    vkDestroyShaderModule(ctx_.device, rintMod, nullptr);
 
     // Build Shader Binding Table (SBT)
     const uint32_t handleSize = ctx_.rtProps.shaderGroupHandleSize;
@@ -828,17 +885,22 @@ void Renderer::createPipelines() {
 
     const VkDeviceSize rgenSize = VkContext::alignUp(handleSizeAligned, baseAlign);
     const VkDeviceSize missSize = VkContext::alignUp(handleSizeAligned, baseAlign);
-    const VkDeviceSize hitSize = VkContext::alignUp(handleSizeAligned, baseAlign);
+    const VkDeviceSize hitSize = VkContext::alignUp(2 * handleSizeAligned, baseAlign);
     const VkDeviceSize totalSbtSize = rgenSize + missSize + hitSize;
 
-    std::vector<uint8_t> handles(3 * handleSize);
+    const uint32_t groupCount = static_cast<uint32_t>(groups.size());
+    std::vector<uint8_t> handles(groupCount * handleSize);
     VK_CHECK(ctx_.rt.getRayTracingShaderGroupHandles(
-        ctx_.device, rtPipe_, 0, 3, handles.size(), handles.data()));
+        ctx_.device, rtPipe_, 0, groupCount, handles.size(), handles.data()));
 
+    // Two hit records: an instance picks its own with instanceShaderBindingTableRecordOffset
     std::vector<uint8_t> sbtData(totalSbtSize, 0);
     std::memcpy(sbtData.data() + 0, handles.data() + 0 * handleSize, handleSize);
     std::memcpy(sbtData.data() + rgenSize, handles.data() + 1 * handleSize, handleSize);
-    std::memcpy(sbtData.data() + rgenSize + missSize, handles.data() + 2 * handleSize, handleSize);
+    std::memcpy(sbtData.data() + rgenSize + missSize + kSbtHitTriangles * handleSizeAligned,
+                handles.data() + 2 * handleSize, handleSize);
+    std::memcpy(sbtData.data() + rgenSize + missSize + kSbtHitAnalytic * handleSizeAligned,
+                handles.data() + 3 * handleSize, handleSize);
 
     sbtBuffer_ = ctx_.createDeviceBufferWithData(
         sbtData.data(), totalSbtSize,
@@ -933,8 +995,9 @@ void Renderer::createDescriptorPoolAndSets() {
         VkDescriptorBufferInfo matBuf{materialBuffer_.buffer, 0, VK_WHOLE_SIZE};
         VkDescriptorBufferInfo cAccumInfo{causticAccumBuffer_.buffer, 0, VK_WHOLE_SIZE};
         VkDescriptorBufferInfo hAccumInfo{hazeAccumBuffer_.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo primBuf{analyticPrimBuffer_.buffer, 0, VK_WHOLE_SIZE};
 
-        std::array<VkWriteDescriptorSet, 8> ctWrites{};
+        std::array<VkWriteDescriptorSet, 9> ctWrites{};
         ctWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asWrite, causticTraceDS_[curr], 0, 0, 1,
                        VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nullptr, nullptr, nullptr};
         ctWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, causticTraceDS_[curr], 1, 0, 1,
@@ -951,6 +1014,8 @@ void Renderer::createDescriptorPoolAndSets() {
                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cAccumInfo, nullptr};
         ctWrites[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, causticTraceDS_[curr], 7, 0, 1,
                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &hAccumInfo, nullptr};
+        ctWrites[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, causticTraceDS_[curr], 8, 0, 1,
+                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &primBuf, nullptr};
         vkUpdateDescriptorSets(ctx_.device, static_cast<uint32_t>(ctWrites.size()), ctWrites.data(), 0, nullptr);
 
         VkDescriptorImageInfo hazeVolStor{VK_NULL_HANDLE, hazeVolumeImg_.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -983,6 +1048,7 @@ void Renderer::updateRenderTargetDescriptors() {
     VkDescriptorBufferInfo iBufInfo{indexBuffer_.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo mInfoBuf{meshInfoBuffer_.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo matBuf{materialBuffer_.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo primBuf{analyticPrimBuffer_.buffer, 0, VK_WHOLE_SIZE};
 
     VkDescriptorImageInfo rawHdrInfo{VK_NULL_HANDLE, rawHdrImg_.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo gbufInfo{VK_NULL_HANDLE, gbufMetaImg_.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1015,7 +1081,7 @@ void Renderer::updateRenderTargetDescriptors() {
                                            VK_IMAGE_LAYOUT_GENERAL};
 
         // Main RT DS
-        std::array<VkWriteDescriptorSet, 9> rtWrites{};
+        std::array<VkWriteDescriptorSet, 10> rtWrites{};
         rtWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asWrite, rtDS_[curr], 0, 0, 1,
                        VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nullptr, nullptr, nullptr};
         rtWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rtDS_[curr], 1, 0, 1,
@@ -1034,6 +1100,8 @@ void Renderer::updateRenderTargetDescriptors() {
                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rawHdrInfo, nullptr, nullptr};
         rtWrites[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rtDS_[curr], 8, 0, 1,
                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &gbufInfo, nullptr, nullptr};
+        rtWrites[9] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rtDS_[curr], 9, 0, 1,
+                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &primBuf, nullptr};
         vkUpdateDescriptorSets(ctx_.device, static_cast<uint32_t>(rtWrites.size()), rtWrites.data(), 0, nullptr);
 
         // Haze March DS
@@ -1116,8 +1184,9 @@ void Renderer::recordTLASBuild(VkCommandBuffer cmd, uint32_t slot, const Scene& 
         VkAccelerationStructureInstanceKHR inst{};
         inst.transform = toVkTransform(instances[i].transform);
         inst.instanceCustomIndex = static_cast<uint32_t>(i);
-        inst.mask = 0xFF;
-        inst.instanceShaderBindingTableRecordOffset = 0;
+        const bool analytic = scene.meshes()[instances[i].meshIndex].analytic();
+        inst.mask = analytic ? kMaskSolids : kMaskTriangles;
+        inst.instanceShaderBindingTableRecordOffset = analytic ? kSbtHitAnalytic : kSbtHitTriangles;
         inst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         inst.accelerationStructureReference = blasList_[instances[i].meshIndex].deviceAddress;
         gpuInsts[i] = inst;

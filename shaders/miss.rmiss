@@ -1,14 +1,7 @@
 #version 460
 #extension GL_EXT_ray_tracing : require
 
-struct HitPayload {
-    vec3 hitPos;
-    float hitT;
-    vec3 outwardNormal;
-    uint instIdx;
-    vec3 localDir;
-    uint flags;
-};
+#include "common.glsl"
 
 layout(location = 0) rayPayloadInEXT HitPayload payload;
 

@@ -56,10 +56,27 @@ struct Material {
 };
 
 struct MeshInfo {
-    uint vertexOffset;
+    uint vertexOffset; // analytic solids: index of their first primitive instead
     uint indexOffset;
     uint materialId;
     uint flags; // bit 0 = dynamic, bit 1 = gemstone
+};
+
+// Instance masks: the gems and the tabletop are triangles, the curved solids are boxes with
+// an intersection shader. A ray inside a gem can only meet triangles, and says so, which
+// spares it the solids. Mirror kMaskTriangles / kMaskSolids in src/renderer.h.
+const uint MASK_TRIANGLES = 0x01u;
+const uint MASK_SOLIDS = 0x02u;
+const uint MASK_ALL = 0xFFu;
+
+// What a closest-hit or miss shader tells the path tracer about the end of a ray
+struct HitPayload {
+    vec3 hitPos;
+    float hitT;         // negative: the ray missed everything
+    vec3 outwardNormal;
+    uint instIdx;
+    vec3 localDir;      // ray direction in the object space of what was hit
+    uint flags;         // bits 0-7 = the instance's MeshInfo flags, bits 8 and up = material index
 };
 
 struct Light {

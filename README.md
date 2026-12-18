@@ -24,8 +24,16 @@ all moving slowly; there is nothing to control.
 - **Reflections** of the gems in the polished table and gold, soft ray-traced shadows, a subtle
   depth of field, bloom and star glare on the brightest glints.
 
-The gem geometry (round brilliant, emerald, Asscher, cushion, trillion, marquise and radiant
-cuts) is generated procedurally at start-up.
+- **Exact curved surfaces**: the gold rings, the pedestal under the centre diamond and the rim
+  of the table are not tessellated. The acceleration structure holds only boxes around pieces
+  of them, and an intersection shader finds where a ray meets the true surface inside, in
+  closed form: quadratics for the rings and the rim, quartics for the pedestal, whose halo is
+  a torus and whose bent, tapering legs are pieces of Dupin cyclides. Their outlines and
+  reflections stay smooth however closely the camera looks.
+
+Everything is generated procedurally at start-up. The gems (round brilliant, emerald, Asscher,
+cushion, trillion, marquise and radiant cuts) and the flat top of the table are triangles, which
+is exactly what they are.
 
 ## Requirements
 
@@ -66,5 +74,6 @@ a 4K display keeps the same frame rate. Use `--render-scale 1` to trace at full 
 ## Layout
 
 - `src/` – application, Vulkan setup, renderer, scene animation and gem geometry
-- `shaders/` – path tracer (`raygen.rgen`), photon tracing and caustic map
-  (`caustic_trace.comp`, `caustic_resolve.comp`), temporal accumulation, bloom and tone mapping
+- `shaders/` – path tracer (`raygen.rgen`), the curved surfaces (`analytic.glsl`,
+  `intersection.rint`), photon tracing and caustic map (`caustic_trace.comp`,
+  `caustic_resolve.comp`), temporal accumulation, bloom and tone mapping

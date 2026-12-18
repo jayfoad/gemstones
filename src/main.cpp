@@ -129,13 +129,18 @@ int main(int argc, char** argv) {
 
             if (cfg.verbose) {
                 const uint32_t api = ctx.deviceProps.apiVersion;
-                size_t triangles = 0;
-                for (const auto& mesh : scene.meshes()) triangles += mesh.indices.size() / 3;
+                // Faceted and flat surfaces are triangles; curved ones are exact, and the
+                // acceleration structure holds only boxes around pieces of them
+                size_t triangles = 0, boxes = 0;
+                for (const auto& mesh : scene.meshes()) {
+                    triangles += mesh.indices.size() / 3;
+                    boxes += mesh.prims.size();
+                }
                 std::cout << "GPU: " << ctx.deviceProps.deviceName << " (Vulkan "
                           << VK_VERSION_MAJOR(api) << "." << VK_VERSION_MINOR(api) << "."
                           << VK_VERSION_PATCH(api) << ")\n"
-                          << "Scene: " << scene.meshes().size() << " meshes, "
-                          << triangles << " triangles\n"
+                          << "Scene: " << triangles << " triangles, " << boxes
+                          << " boxes around analytic surfaces\n"
                           << "Rendering at " << renderer.width() << "x" << renderer.height()
                           << " in a " << renderer.windowWidth() << "x" << renderer.windowHeight()
                           << " window\n";

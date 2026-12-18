@@ -53,6 +53,13 @@ private:
     static constexpr uint32_t kHazeResY = 112;
     static constexpr uint32_t kHazeResZ = 224;
     static constexpr uint32_t kNumTimestamps = 9;
+    // Hit records in the shader binding table
+    static constexpr uint32_t kSbtHitTriangles = 0; // gems, tabletop: hardware triangle intersection
+    static constexpr uint32_t kSbtHitAnalytic = 1;  // curved solids: intersection shader
+    // Instance masks, so that a ray known to be inside a gem can leave the solids out.
+    // Keep in sync with MASK_TRIANGLES / MASK_SOLIDS in shaders/common.glsl.
+    static constexpr uint32_t kMaskTriangles = 0x01;
+    static constexpr uint32_t kMaskSolids = 0x02;
     static constexpr uint64_t kAutoPixelBudget = 1600ull * 900ull;
 
     void createSwapchain();
@@ -105,6 +112,8 @@ private:
     Buffer indexBuffer_{};
     Buffer meshInfoBuffer_{};
     Buffer materialBuffer_{};
+    Buffer analyticPrimBuffer_{}; // the curved solids' primitives, read by the intersection code
+    Buffer aabbBuffer_{};         // and their boxes, which their BLASes are built from
     std::vector<AccelStruct> blasList_;
 
     // Dynamic per-frame TLAS & UBO

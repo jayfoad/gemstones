@@ -23,6 +23,8 @@ set(SHADERS
     haze_march.comp
     raygen.rgen
     closesthit.rchit
+    closesthit_analytic.rchit
+    intersection.rint
     miss.rmiss
     temporal.comp
     bloom.comp
@@ -36,7 +38,7 @@ foreach(SHADER ${SHADERS})
     add_custom_command(
         OUTPUT "${DST}"
         COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O -I "${SHADER_DIR}" "${SRC}" -o "${DST}"
-        DEPENDS "${SRC}" "${SHADER_DIR}/common.glsl"
+        DEPENDS "${SRC}" "${SHADER_DIR}/common.glsl" "${SHADER_DIR}/analytic.glsl"
         COMMENT "Compiling shader ${SHADER}"
         VERBATIM
     )

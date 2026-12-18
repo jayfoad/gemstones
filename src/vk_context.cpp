@@ -183,6 +183,7 @@ void VkContext::init(GLFWwindow* window, bool enableValidation) {
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtFeatures{};
     rtFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
     rtFeatures.rayTracingPipeline = VK_TRUE;
+    rtFeatures.rayTraversalPrimitiveCulling = VK_TRUE; // for gl_RayFlagsSkipAABBEXT
     rtFeatures.pNext = &rqFeatures;
 
     VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures{};

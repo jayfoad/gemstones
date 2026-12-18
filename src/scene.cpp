@@ -5,14 +5,13 @@
 
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 
 enum MeshId : uint32_t {
-    kMeshTable = 0,
-    kMeshInnerGoldRing,
-    kMeshOuterGoldRing,
-    kMeshCrownPedestal,
+    kMeshTable = 0, // the flat top and bottom of the table
+    kMeshSolids,    // everything curved: the table's rim, the gold rings and the pedestal
     kMeshRoundBrilliant,
     kMeshEmeraldCut,
     kMeshAsscherCut,
@@ -21,6 +20,9 @@ enum MeshId : uint32_t {
     kMeshMarquiseCut,
     kMeshRadiantCut,
 };
+
+// Instance of the centre diamond; the other gems follow it
+constexpr size_t kInstCentreDiamond = 2;
 
 enum MaterialId : uint32_t {
     kMatTable = 0,
@@ -40,11 +42,32 @@ constexpr uint32_t kFlagGemstone = 1u << 1;
 } // namespace
 
 Scene::Scene() {
-    // 1. Build all procedural meshes
-    meshes_.push_back(Geometry::createTable(tableRadius(), 0.36f, 128));
-    meshes_.push_back(Geometry::createChamferedRing(1.06f, 1.11f, 0.014f, 96));
-    meshes_.push_back(Geometry::createChamferedRing(2.74f, 2.80f, 0.014f, 128));
-    meshes_.push_back(Geometry::createCrownPedestal(0.70f, 0.042f, 96));
+    // 1. Build the geometry: exact curved solids for the gold and the rim of the table,
+    //    triangle meshes for what is flat: the gems' facets and the tabletop
+    MeshData tableSlab, tableRim;
+    Geometry::createTable(tableRadius(), 0.36f, tableSlab, tableRim);
+    meshes_.push_back(std::move(tableSlab));
+
+    // All the curved solids share one mesh, hence one acceleration structure and one instance,
+    // so that a ray has a single extra structure to search however many solids there are.
+    // Each primitive carries its own material.
+    MeshData solids;
+    solids.boundsMin = glm::vec3(1e9f);
+    solids.boundsMax = glm::vec3(-1e9f);
+    auto addSolid = [&solids](const MeshData& part, uint32_t materialId) {
+        for (AnalyticPrim prim : part.prims) {
+            prim.materialId = materialId;
+            solids.prims.push_back(prim);
+        }
+        solids.boundsMin = glm::min(solids.boundsMin, part.boundsMin);
+        solids.boundsMax = glm::max(solids.boundsMax, part.boundsMax);
+        solids.boundingRadius = std::max(solids.boundingRadius, part.boundingRadius);
+    };
+    addSolid(tableRim, kMatTable);
+    addSolid(Geometry::createChamferedRing(1.06f, 1.11f, 0.014f), kMatGold);
+    addSolid(Geometry::createChamferedRing(2.74f, 2.80f, 0.014f), kMatGold);
+    addSolid(Geometry::createCrownPedestal(0.70f, 0.042f), kMatGold);
+    meshes_.push_back(std::move(solids));
     meshes_.push_back(Geometry::createRoundBrilliant());
     meshes_.push_back(Geometry::createEmeraldCut());
     meshes_.push_back(Geometry::createAsscherCut());
@@ -131,26 +154,25 @@ Scene::Scene() {
         glm::vec4(0.0f, 1.0f, 0.0f, 0.0f),
     };
 
-    // 3. Allocate instance slots (14 instances total: 4 static architecture + 10 gemstones)
-    instances_.resize(14);
+    // 3. Allocate instance slots (12 instances total: 2 static architecture + 10 gemstones).
+    //    The material given for the solids is not used: their primitives have their own.
+    instances_.resize(12);
     instances_[0] = {kMeshTable, kMatTable, 0, glm::mat4(1.0f)};
-    instances_[1] = {kMeshInnerGoldRing, kMatGold, 0, glm::mat4(1.0f)};
-    instances_[2] = {kMeshOuterGoldRing, kMatGold, 0, glm::mat4(1.0f)};
-    instances_[3] = {kMeshCrownPedestal, kMatGold, 0, glm::mat4(1.0f)};
+    instances_[1] = {kMeshSolids, kMatGold, 0, glm::mat4(1.0f)};
 
     // Hero & accent gemstones
-    instances_[4]  = {kMeshRoundBrilliant, kMatDiamond,      kFlagDynamic | kFlagGemstone};
-    instances_[5]  = {kMeshEmeraldCut,     kMatEmerald,      kFlagDynamic | kFlagGemstone};
-    instances_[6]  = {kMeshCushionCut,     kMatRuby,         kFlagDynamic | kFlagGemstone};
-    instances_[7]  = {kMeshAsscherCut,     kMatSapphire,     kFlagDynamic | kFlagGemstone};
-    instances_[8]  = {kMeshTrillionCut,    kMatAmethyst,     kFlagDynamic | kFlagGemstone};
-    instances_[9]  = {kMeshMarquiseCut,    kMatAlexandrite,  kFlagDynamic | kFlagGemstone};
-    instances_[10] = {kMeshRadiantCut,     kMatGoldenSphene, kFlagDynamic | kFlagGemstone};
+    instances_[2] = {kMeshRoundBrilliant, kMatDiamond,      kFlagDynamic | kFlagGemstone};
+    instances_[3] = {kMeshEmeraldCut,     kMatEmerald,      kFlagDynamic | kFlagGemstone};
+    instances_[4] = {kMeshCushionCut,     kMatRuby,         kFlagDynamic | kFlagGemstone};
+    instances_[5] = {kMeshAsscherCut,     kMatSapphire,     kFlagDynamic | kFlagGemstone};
+    instances_[6] = {kMeshTrillionCut,    kMatAmethyst,     kFlagDynamic | kFlagGemstone};
+    instances_[7] = {kMeshMarquiseCut,    kMatAlexandrite,  kFlagDynamic | kFlagGemstone};
+    instances_[8] = {kMeshRadiantCut,     kMatGoldenSphene, kFlagDynamic | kFlagGemstone};
 
     // 3 accent loose round brilliant diamonds resting directly on the table
+    instances_[9]  = {kMeshRoundBrilliant, kMatDiamond, kFlagDynamic | kFlagGemstone};
+    instances_[10] = {kMeshRoundBrilliant, kMatDiamond, kFlagDynamic | kFlagGemstone};
     instances_[11] = {kMeshRoundBrilliant, kMatDiamond, kFlagDynamic | kFlagGemstone};
-    instances_[12] = {kMeshRoundBrilliant, kMatDiamond, kFlagDynamic | kFlagGemstone};
-    instances_[13] = {kMeshRoundBrilliant, kMatDiamond, kFlagDynamic | kFlagGemstone};
 
     if (instances_.size() > kMaxInstances) {
         throw std::runtime_error("Scene has more instances than kMaxInstances.");
@@ -173,16 +195,16 @@ void Scene::update(float t, uint32_t frameIndex, uint32_t width, uint32_t height
         instances_[idx].worldRadius = meshes_[instances_[idx].meshIndex].boundingRadius * scale;
     };
 
-    // 4: Sovereign Diamond centerpiece — levitating & slowly precessing above the sculpted gold crown
+    // 2: Sovereign Diamond centerpiece — levitating & slowly precessing above the sculpted gold crown
     {
         float hoverY = 0.88f + 0.045f * std::sin(t * 0.55f);
         float yaw = t * 0.24f + 0.4f;
         float tiltX = 0.22f + 0.07f * std::sin(t * 0.37f);
         float tiltZ = 0.09f * std::cos(t * 0.43f);
-        setGemTransform(4, glm::vec3(0.0f, hoverY, 0.0f), 0.76f, yaw, tiltX, tiltZ);
+        setGemTransform(kInstCentreDiamond, glm::vec3(0.0f, hoverY, 0.0f), 0.76f, yaw, tiltX, tiltZ);
     }
 
-    // 5..10: Six royal colored gemstones arranged in an organic showcase gallery ring
+    // 3..8: Six royal colored gemstones arranged in an organic showcase gallery ring
     struct RingGemSpec {
         size_t idx;
         float baseAngle;
@@ -194,12 +216,12 @@ void Scene::update(float t, uint32_t frameIndex, uint32_t width, uint32_t height
         float phase;
     };
     const RingGemSpec ringGems[6] = {
-        {5,  0.32f, 1.92f, 0.58f, 0.43f,  0.19f, 0.26f, 0.0f}, // Colombian Emerald
-        {6,  1.38f, 1.96f, 0.55f, 0.44f, -0.21f, 0.22f, 1.1f}, // Burmese Ruby
-        {7,  2.42f, 1.88f, 0.56f, 0.47f,  0.17f, 0.20f, 2.3f}, // Kashmir Sapphire (Asscher)
-        {8,  3.48f, 1.98f, 0.57f, 0.42f, -0.23f, 0.28f, 3.5f}, // Siberian Amethyst (Trillion)
-        {9,  4.52f, 1.94f, 0.64f, 0.42f,  0.25f, 0.24f, 4.7f}, // Pleochroic Alexandrite (Marquise)
-        {10, 5.56f, 1.90f, 0.56f, 0.44f, -0.18f, 0.25f, 5.6f}, // Imperial Golden Sphene (Radiant)
+        {3, 0.32f, 1.92f, 0.58f, 0.43f,  0.19f, 0.26f, 0.0f}, // Colombian Emerald
+        {4, 1.38f, 1.96f, 0.55f, 0.44f, -0.21f, 0.22f, 1.1f}, // Burmese Ruby
+        {5, 2.42f, 1.88f, 0.56f, 0.47f,  0.17f, 0.20f, 2.3f}, // Kashmir Sapphire (Asscher)
+        {6, 3.48f, 1.98f, 0.57f, 0.42f, -0.23f, 0.28f, 3.5f}, // Siberian Amethyst (Trillion)
+        {7, 4.52f, 1.94f, 0.64f, 0.42f,  0.25f, 0.24f, 4.7f}, // Pleochroic Alexandrite (Marquise)
+        {8, 5.56f, 1.90f, 0.56f, 0.44f, -0.18f, 0.25f, 5.6f}, // Imperial Golden Sphene (Radiant)
     };
 
     for (const auto& g : ringGems) {
@@ -213,7 +235,7 @@ void Scene::update(float t, uint32_t frameIndex, uint32_t width, uint32_t height
         setGemTransform(g.idx, pos, g.scale, yaw, tiltX, tiltZ);
     }
 
-    // 11..13: Three loose accent round brilliant diamonds resting naturally tilted on their pavilions
+    // 9..11: Three loose accent round brilliant diamonds resting naturally tilted on their pavilions
     // (Round brilliant pavilion angle = 40.75 deg = 0.711 rad -> tilted ~0.72 rad rests cleanly on pavilion!)
     struct AccentSpec {
         size_t idx;
@@ -223,9 +245,9 @@ void Scene::update(float t, uint32_t frameIndex, uint32_t width, uint32_t height
         float spin;
     };
     const AccentSpec accents[3] = {
-        {11, 0.88f, 1.36f, 0.27f,  0.14f},
-        {12, 2.95f, 1.40f, 0.24f, -0.16f},
-        {13, 5.02f, 1.34f, 0.26f,  0.12f},
+        {9,  0.88f, 1.36f, 0.27f,  0.14f},
+        {10, 2.95f, 1.40f, 0.24f, -0.16f},
+        {11, 5.02f, 1.34f, 0.26f,  0.12f},
     };
     for (const auto& a : accents) {
         glm::vec3 pos(a.radius * std::cos(a.angle), a.scale * 0.66f, a.radius * std::sin(a.angle));
@@ -276,7 +298,7 @@ void Scene::update(float t, uint32_t frameIndex, uint32_t width, uint32_t height
     }
 
     // Subtle cinematic Depth-of-Field focused smoothly on the Sovereign Diamond centerpiece
-    float focusDist = glm::length(instances_[4].worldCenter - camPos);
+    float focusDist = glm::length(instances_[kInstCentreDiamond].worldCenter - camPos);
     ubo_.cameraPosAndFov = glm::vec4(camPos, fovY);
     ubo_.dofParams = glm::vec4(focusDist, 0.005f, t, static_cast<float>(frameIndex));
 
@@ -326,7 +348,7 @@ void Scene::update(float t, uint32_t frameIndex, uint32_t width, uint32_t height
         const float az = camAzimuth + glm::half_pi<float>() + 0.45f * std::sin(t * 0.13f);
         const float el = glm::radians(52.0f + 10.0f * std::sin(t * 0.09f + 1.0f));
         const glm::vec3 toSource(std::cos(el) * std::cos(az), std::sin(el), std::cos(el) * std::sin(az));
-        const glm::vec3 target = instances_[4].worldCenter +
+        const glm::vec3 target = instances_[kInstCentreDiamond].worldCenter +
             glm::vec3(0.26f * std::sin(t * 0.31f), 0.10f, 0.26f * std::cos(t * 0.23f));
         const float envelope = glm::smoothstep(-0.35f, 0.15f, std::sin(t * 0.11f + 1.0f));
         ubo_.beamOriginAndRadius = glm::vec4(target + toSource * 5.0f, 0.016f);

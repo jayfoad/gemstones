@@ -19,7 +19,7 @@ struct alignas(16) GpuMaterial {
 };
 
 struct alignas(16) GpuMeshInfo {
-    uint32_t vertexOffset;
+    uint32_t vertexOffset; // analytic solids: index of their first primitive instead
     uint32_t indexOffset;
     uint32_t materialId;
     uint32_t flags; // bit 0 = dynamic, bit 1 = gemstone

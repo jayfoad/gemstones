@@ -1,10 +1,13 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_flags_primitive_culling : require
 #extension GL_EXT_scalar_block_layout : require
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#define ANALYTIC_PRIM_BINDING 8
 #include "common.glsl"
+#include "analytic.glsl"
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
 layout(set = 0, binding = 1) uniform SceneBlock {
@@ -29,25 +32,73 @@ layout(set = 0, binding = 7, std430) buffer HazeAccumBuffer {
     uint hazeAccum[]; // 3 * HAZE_RES.x * HAZE_RES.y * HAZE_RES.z (R, G, B fixed-point)
 };
 
-// Compute flat outward world normal + local ray dir for a committed rayQuery hit
-void getHitGeometry(rayQueryEXT rq, vec3 rayDir,
-                    out uint instIdx, out MeshInfo info, out vec3 hitPos,
+// Trace a ray to its nearest hit. The gems and the tabletop are triangles, which the traversal
+// intersects and commits by itself. The curved solids are stored as boxes: for each box the
+// ray enters, the traversal stops and the exact surface inside is intersected here, which is
+// what the intersection shader does for the path tracer. A ray inside a gem can only meet
+// triangles (see traceInsideGem in raygen.rgen) and skips all that.
+// Returns the nearest curved surface met, as (primitive index, which part of it): that is
+// the hit committed if the hit is not a triangle.
+uvec2 traceNearest(rayQueryEXT rq, vec3 origin, vec3 dir, float tMin, float tMax, bool insideGem) {
+    if (insideGem) {
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipAABBEXT,
+                              MASK_TRIANGLES, origin, tMin, dir, tMax);
+        while (rayQueryProceedEXT(rq)) {}
+        return uvec2(0u);
+    }
+
+    uvec2 solid = uvec2(0u);
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, MASK_ALL, origin, tMin, dir, tMax);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) {
+            continue;
+        }
+        uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
+        uint primIdx = meshInfos[instIdx].vertexOffset +
+                       uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+        bool anyHitYet =
+            rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+        float tNearest = anyHitYet ? rayQueryGetIntersectionTEXT(rq, true) : tMax;
+        float t;
+        uint kind;
+        if (intersectAnalytic(primIdx,
+                              rayQueryGetIntersectionObjectRayOriginEXT(rq, false),
+                              rayQueryGetIntersectionObjectRayDirectionEXT(rq, false),
+                              tMin, tNearest, t, kind)) {
+            rayQueryGenerateIntersectionEXT(rq, t);
+            solid = uvec2(primIdx, kind);
+        }
+    }
+    return solid;
+}
+
+// Material, position, outward world normal and local ray direction of a committed rayQuery hit
+void getHitGeometry(rayQueryEXT rq, vec3 rayDir, uvec2 solid,
+                    out uint materialId, out vec3 hitPos,
                     out vec3 outwardNormal, out vec3 localDir) {
-    instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
-    uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
     float t = rayQueryGetIntersectionTEXT(rq, true);
 
-    info = meshInfos[instIdx];
-    uint i0 = indices[info.indexOffset + primIdx * 3u + 0u];
-    uint i1 = indices[info.indexOffset + primIdx * 3u + 1u];
-    uint i2 = indices[info.indexOffset + primIdx * 3u + 2u];
+    vec3 objNormal;
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        MeshInfo info = meshInfos[rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true)];
+        uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+        uint i0 = indices[info.indexOffset + primIdx * 3u + 0u];
+        uint i1 = indices[info.indexOffset + primIdx * 3u + 1u];
+        uint i2 = indices[info.indexOffset + primIdx * 3u + 2u];
 
-    vec3 p0 = vertices[info.vertexOffset + i0].pos.xyz;
-    vec3 p1 = vertices[info.vertexOffset + i1].pos.xyz;
-    vec3 p2 = vertices[info.vertexOffset + i2].pos.xyz;
+        vec3 p0 = vertices[info.vertexOffset + i0].pos.xyz;
+        vec3 p1 = vertices[info.vertexOffset + i1].pos.xyz;
+        vec3 p2 = vertices[info.vertexOffset + i2].pos.xyz;
 
-    // Exact flat facet normal in object space (guaranteed outward by watertight construction)
-    vec3 objNormal = normalize(cross(p1 - p0, p2 - p0));
+        // Exact flat facet normal in object space (guaranteed outward by watertight construction)
+        objNormal = normalize(cross(p1 - p0, p2 - p0));
+        materialId = info.materialId;
+    } else {
+        vec3 objPos = rayQueryGetIntersectionObjectRayOriginEXT(rq, true) +
+                      rayQueryGetIntersectionObjectRayDirectionEXT(rq, true) * t;
+        objNormal = analyticNormal(solid.x, solid.y, objPos);
+        materialId = analyticPrims[solid.x].info.z;
+    }
 
     mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
     mat4x3 w2o = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
@@ -305,9 +356,7 @@ void main() {
     // 4. Follow the photon through refraction, total internal reflection and facet reflection
     for (int bounce = 0; bounce < 12; ++bounce) {
         rayQueryEXT rq;
-        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xFF,
-                              rayOrigin, 0.0006, rayDir, 30.0);
-        while (rayQueryProceedEXT(rq)) {}
+        uvec2 solid = traceNearest(rq, rayOrigin, rayDir, 0.0006, 30.0, insideGem);
 
         bool hitSomething =
             rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
@@ -326,10 +375,9 @@ void main() {
         }
         if (!hitSomething) break;
 
-        uint instIdx;
-        MeshInfo info;
+        uint materialId;
         vec3 hitPos, outwardN, localDir;
-        getHitGeometry(rq, rayDir, instIdx, info, hitPos, outwardN, localDir);
+        getHitGeometry(rq, rayDir, solid, materialId, hitPos, outwardN, localDir);
 
         if (insideGem) {
             float sigma = evalSpectralAbsorption(materials[currentMatId], lambdaNm, localDir);
@@ -342,15 +390,15 @@ void main() {
 
         // Landed on the tabletop. Studio light counts only if a gem redirected it (the path
         // tracer lights the table directly); the beam has no other way of lighting the table.
-        if (instIdx == 0u) {
+        Material mat = materials[materialId];
+        int matType = int(mat.albedoAndType.w + 0.5);
+        if (matType == 0) {
             if ((hitAnyGem || isBeam) && hitPos.y > -0.02 && outwardN.y > 0.5) {
                 splatCaustic(hitPos.xz, photonColor * throughput);
             }
             break;
         }
-
-        Material mat = materials[info.materialId];
-        if (int(mat.albedoAndType.w + 0.5) != 2) {
+        if (matType != 2) {
             break; // absorbed by the gold
         }
 
@@ -383,7 +431,7 @@ void main() {
             rayDir = normalize(refr);
             rayOrigin = hitPos - N * 0.0008;
             insideGem = entering;
-            if (entering) currentMatId = info.materialId;
+            if (entering) currentMatId = materialId;
         }
     }
 }
